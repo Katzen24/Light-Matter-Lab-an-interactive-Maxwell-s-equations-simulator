@@ -1,0 +1,223 @@
+{% macro slider(label, bind, reach=None, step=None) -%}
+<div class="slider" data-bind="{{ bind }}"{% if reach %} data-reach="{{ reach }}"{% endif %}{% if step %} data-step="{{ step }}"{% endif %}>
+  <span class="name">{{ label }}</span>
+  <input type="range" aria-label="{{ label }}">
+  <input type="number" aria-label="{{ label }}">
+</div>
+{%- endmacro %}
+{% macro choice(label, bind, options) -%}
+<label class="field">{{ label }}<select data-bind="{{ bind }}">{% for value, text in options %}<option value="{{ value }}">{{ text }}</option>{% endfor %}</select></label>
+{%- endmacro %}
+{% macro material(label, bind) -%}
+<label class="field">{{ label }}<select data-bind="{{ bind }}" data-materials></select></label>
+{%- endmacro %}
+{% macro segmented(bind, options) -%}
+<div class="segmented" data-bind="{{ bind }}">{% for value, text in options %}<button type="button" data-value="{{ value }}">{{ text }}</button>{% endfor %}</div>
+{%- endmacro %}
+{% macro check(label, bind) -%}
+<label class="check"><input type="checkbox" data-bind="{{ bind }}"> {{ label }}</label>
+{%- endmacro %}
+{% macro light(group) -%}
+<h2>Light</h2>
+{{ slider("Wavelength, nm", group ~ ".wavelength", 1000) }}
+<p class="hint colour-name" data-group="{{ group }}"></p>
+{{ choice("Field", group ~ ".polarisation", [("s", "s: electric field out of the picture"), ("p", "p: electric field in the picture")]) }}
+{{ choice("Grid", group ~ ".quality", [("fast", "Fast"), ("normal", "Normal"), ("fine", "Fine, slower")]) }}
+{%- endmacro %}
+<!doctype html>
+<html lang="en" translate="no">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="google" content="notranslate">
+<meta name="theme-color" content="#0b0f18">
+<title>Light Matter Lab</title>
+<link rel="icon" href="{{ url_for('static', filename='icon.svg') }}">
+<link rel="stylesheet" href="{{ url_for('static', filename='vendor/katex/katex.min.css') }}">
+<link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body data-mode="waves" data-tab="controls" data-compare="false" data-learning="false" data-busy="true">
+<header class="bar">
+  <h1>Light Matter Lab</h1>
+  <nav class="modes" aria-label="Simulation">
+    <button type="button" data-mode="waves">Waves</button>
+    <button type="button" data-mode="tunnel">Tunnelling</button>
+    <button type="button" data-mode="layers">Layers</button>
+  </nav>
+  <div class="actions">
+    <button type="button" id="learn">Learn</button>
+    <button type="button" id="compare">Compare</button>
+    <button type="button" id="share">Share</button>
+    <button type="button" id="export">Export</button>
+    <button type="button" id="accuracy">Accuracy</button>
+    <select id="language" aria-label="Language"><option value="en">English</option><option value="es">Español</option></select>
+  </div>
+</header>
+
+<main>
+  <div id="viewports"></div>
+  <div id="tabs" role="tablist" aria-label="Panel">
+    <button type="button" role="tab" data-tab="explain">Explanation</button>
+    <button type="button" role="tab" data-tab="controls">Controls</button>
+    <button type="button" role="tab" data-tab="plots">Plots</button>
+  </div>
+  <section id="plots" data-panel="plots" aria-label="Plots"></section>
+
+  <aside class="controls" data-panel="controls" aria-label="Controls">
+    <section id="versus">
+      <div id="sides" class="segmented"><button type="button" data-side="0">Left view</button><button type="button" data-side="1">Right view</button></div>
+      <p class="hint">The controls change the view you choose here, or the one you touch.</p>
+    </section>
+
+    <section data-for="waves">
+      <h2>Examples</h2>
+      <div class="examples" data-mode="waves"></div>
+      <h2>Build your own</h2>
+      {{ choice("Scene", "waves.scene", [("slits", "Slits in a wall"), ("grating", "Grooved glass, a grating"), ("lens", "Lens"), ("guide", "Light guide"), ("cylinder", "Rod seen from its end"), ("pulse", "Short flash through a block")]) }}
+      <div data-when="waves.scene=slits">
+        {{ slider("Number of slits", "waves.count") }}
+        {{ slider("Width of each slit, nm", "waves.width", 2500, 10) }}
+        <div id="spacing-row">{{ slider("Distance between slits, nm", "waves.spacing", 5000, 10) }}</div>
+      </div>
+      <div data-when="waves.scene=grating">
+        {{ material("Material", "waves.ridges") }}
+        {{ slider("Distance between grooves, nm", "waves.period", 3000, 10) }}
+        {{ slider("Depth of the grooves, nm", "waves.depth", 1500, 10) }}
+      </div>
+      <div data-when="waves.scene=lens">
+        {{ material("Material", "waves.glass") }}
+        {{ slider("Height, µm", "waves.aperture", 10, 0.5) }}
+        {{ slider("Radius of its faces, µm", "waves.curvature", 20, 0.1) }}
+      </div>
+      <div data-when="waves.scene=guide">
+        {{ material("Core", "waves.core") }}
+        {{ material("Outside", "waves.cladding") }}
+        {{ slider("Width of the core, nm", "waves.core_width", 1500, 10) }}
+        {{ slider("Mode", "waves.order", 6) }}
+      </div>
+      <div data-when="waves.scene=cylinder">
+        {{ material("Material", "waves.rod") }}
+        {{ slider("Radius, nm", "waves.radius", 1500, 10) }}
+      </div>
+      <div data-when="waves.scene=pulse">
+        {{ material("Material", "waves.block") }}
+        {{ slider("Length of the block, µm", "waves.length", 8, 0.5) }}
+        {{ slider("Duration of the flash, fs", "waves.duration", 15, 0.5) }}
+      </div>
+      {{ light("waves") }}
+    </section>
+
+    <section data-for="tunnel">
+      <h2>Examples</h2>
+      <div class="examples" data-mode="tunnel"></div>
+      <h2>Build your own</h2>
+      {{ segmented("tunnel.scene", [("prisms", "Gap in glass"), ("guides", "Two guides")]) }}
+      <div data-when="tunnel.scene=prisms">
+        {{ slider("Air gap, nm", "tunnel.gap", 1200, 5) }}
+        {{ slider("Angle of the beam, degrees", "tunnel.angle", 70, 0.5) }}
+        {{ material("Glass", "tunnel.prism") }}
+      </div>
+      <div data-when="tunnel.scene=guides">
+        {{ slider("Gap between guides, nm", "tunnel.guide_gap", 600, 5) }}
+        {{ slider("Width of each guide, nm", "tunnel.core_width", 800, 10) }}
+        {{ material("Guides", "tunnel.core") }}
+        {{ material("Outside", "tunnel.cladding") }}
+      </div>
+      {{ light("tunnel") }}
+    </section>
+
+    <section data-for="layers">
+      <h2>Examples</h2>
+      <div class="examples" data-mode="layers"></div>
+      <h2>Build your own</h2>
+      {{ material("From", "layers.incident") }}
+      <ul id="films" class="films"></ul>
+      <p class="hint" id="no-films">No films: one single surface.</p>
+      <div class="pair"><button type="button" id="add-film">Add a film</button><button type="button" id="repeat-films">Repeat the stack</button></div>
+      {{ material("To", "layers.exit") }}
+      {{ slider("Angle of the beam, degrees", "layers.angle", 70, 0.1) }}
+      {{ light("layers") }}
+    </section>
+
+    <section>
+      <h2>Picture</h2>
+      {{ choice("Show", "view.show", [("field", "The wave"), ("intensity", "Brightness"), ("decibels", "Brightness, faint light too")]) }}
+      {{ slider("Contrast", "view.gain", 6, 0.25) }}
+      {{ choice("Colours", "view.palette", [("blue-amber", "Blue and amber"), ("blue-coral", "Blue and coral"), ("teal-orange", "Teal and orange")]) }}
+      {{ check("Move the wave", "view.moving") }}
+      {{ check("Outline the materials", "view.outline") }}
+    </section>
+  </aside>
+
+  <aside class="reading" data-panel="explain" aria-label="Explanation">
+    <div id="lesson" aria-live="polite"></div>
+    <div id="versus-table"></div>
+    <div id="explanation"></div>
+  </aside>
+</main>
+
+<dialog id="share-dialog" aria-label="Share">
+  <div class="dialog-head"><h2>Share this view</h2><button type="button" class="close">Close</button></div>
+  <div id="share-ready">
+    <p>Scan the code with a phone on the same Wi-Fi, or send the link. It opens exactly what you see.</p>
+    <figure class="code"><img id="share-code" alt="QR code of the link" width="220" height="220"></figure>
+    <div class="copy-row"><input id="share-link" readonly aria-label="Link"><button type="button" id="share-copy" class="primary">Copy</button></div>
+    <p class="hint" id="share-name-note">This link uses the name of your computer. If a phone does not open it, write the IPv4 address below.</p>
+  </div>
+  <p id="share-searching" class="hint" role="status">Looking for the address of this computer</p>
+  <details class="more" id="share-help"><summary>The phone does not open it</summary>
+    <ul class="tools">
+      <li>Both devices must use the same Wi-Fi, not a guest network or mobile data.</li>
+      <li>If Windows asks, allow Docker or Python on private networks.</li>
+      <li>This program must keep running on this computer.</li>
+      <li>If the link does not start with the IPv4 address of your Wi-Fi, write that address below.</li>
+    </ul>
+  </details>
+  <div id="share-address">
+    <p id="share-missing">One number is missing: the address of this computer, which Docker hides from the page. Write it once and the code appears.</p>
+    <label for="share-host">IPv4 address of this computer</label>
+    <div class="copy-row"><input id="share-host" type="text" inputmode="decimal" placeholder="192.168.1.20" autocomplete="off" spellcheck="false"><button type="button" id="share-use">Use it</button></div>
+    <p class="hint">In Windows: Settings, Network and internet, Wi-Fi, properties of your network, IPv4 address. You only do this once.</p>
+    <p class="hint" id="share-check" role="status"></p>
+  </div>
+  <p class="notice">Anyone on this network can open the page while the program runs. There is no password, but they can only look and compute.</p>
+</dialog>
+
+<dialog id="export-dialog" aria-label="Export">
+  <div class="dialog-head"><h2>Export this view</h2><button type="button" class="close">Close</button></div>
+  <div class="choices">
+    <button type="button" id="export-image"><b>PNG</b><small>The picture at this moment, with title and scale</small></button>
+    <button type="button" data-table="results"><b>CSV, results</b><small>Theory, simulation and details of the grid</small></button>
+    <button type="button" data-table="curves"><b>CSV, plots</b><small>Every point of the plots of this scene</small></button>
+  </div>
+  <p class="notice" id="export-problem" role="alert"></p>
+</dialog>
+
+<dialog id="accuracy-dialog" aria-label="Accuracy">
+  <div class="dialog-head"><h2>Accuracy, measured now</h2><button type="button" class="close">Close</button></div>
+  <p>The program solves cases that have an exact answer and compares. The error is what is left; the limit is the largest error accepted. These are tests, not a proof.</p>
+  <div class="scroller"><table id="checks"><thead><tr><th>Part</th><th>Check</th><th>Error</th><th>Limit</th><th>Result</th></tr></thead><tbody></tbody></table></div>
+  <h2 id="limits">What is not modelled</h2>
+  <ul class="tools">
+    <li>Quantum light. There are no single photons, no emission of atoms and no quantum electrodynamics. Light is the classical wave of Maxwell.</li>
+    <li>How a solid gets its colour. The index of each material is a published measurement. The electrons and energy bands behind it are not computed.</li>
+    <li>Very intense light. Materials answer in proportion to the field, so colours do not mix and nothing burns.</li>
+    <li>Heat, movement, magnetic materials and crystals whose index depends on the direction. For those crystals the ordinary ray is used.</li>
+    <li>The third dimension. Everything continues unchanged out of the picture: a lens is a cylindrical lens and a rod is a long wire.</li>
+    <li>Very small metal. Published bulk data stop being valid for pieces of a few nanometres.</li>
+  </ul>
+  <h2>The error of the grid</h2>
+  <ul class="tools">
+    <li>Space is cut in square cells and time in steps. On the grid, light travels slightly slower. Each result shows by how much.</li>
+    <li>With cells half as big the error is four times smaller and the work eight times larger.</li>
+    <li>Curved edges are averaged inside each cell, except on metals, where they become small steps.</li>
+    <li>Heavy scenes use bigger cells to finish in seconds. The panel of each result says how many cells there are per wave.</li>
+    <li>The border absorbs the light that leaves. It returns less than one part in a million in the cases tested. It works worse for light that runs almost parallel to it.</li>
+  </ul>
+</dialog>
+
+<script type="application/json" id="boot">{{ boot | tojson }}</script>
+<script src="{{ url_for('static', filename='vendor/katex/katex.min.js') }}"></script>
+<script type="module" src="{{ url_for('static', filename='js/main.js') }}"></script>
+</body>
+</html>
