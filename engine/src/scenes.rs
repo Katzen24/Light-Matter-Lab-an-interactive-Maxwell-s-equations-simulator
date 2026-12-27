@@ -760,7 +760,7 @@ pub fn edge_ray(index: f64, radius: f64, thickness: f64, height: f64) -> Option<
         return None;
     }
     let slope = (leave + bend - out.asin()).tan();
-    (slope < 0.0).then(|| point.0 - point.1 / slope - 0.5 * thickness)
+    (slope < 0.0).then_some(point.0 - point.1 / slope - 0.5 * thickness)
 }
 
 pub fn lens(glass: &Glass, light: &Light) -> Result<Solution, EngineError> {
