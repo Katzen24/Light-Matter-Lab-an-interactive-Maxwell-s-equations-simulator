@@ -61,15 +61,17 @@ export function prepareShare(currentHash) {
   const needsAddress = () => isName(base) && base !== location.origin && base !== boot.publicUrl;
   const show = () => {
     byId("share-searching").hidden = true;
-    byId("share-ready").hidden = !base;
+    byId("share-ready").hidden = false;
+    byId("share-code").closest("figure").hidden = byId("share-far").hidden = !base;
+    byId("share-near").hidden = Boolean(base);
     byId("share-missing").hidden = Boolean(base);
     byId("share-help").hidden = !base;
     byId("share-address").hidden = Boolean(base) && !needsAddress() && !byId("share-help").open;
-    if (!base) return;
-    const link = `${base}/#${currentHash()}`;
+    const link = `${base ?? location.origin}/#${currentHash()}`;
     byId("share-link").value = link;
+    byId("share-name-note").hidden = !base || !needsAddress();
+    if (!base) return;
     byId("share-code").src = `api/qr.svg?${new URLSearchParams({ text: link })}`;
-    byId("share-name-note").hidden = !needsAddress();
   };
   byId("share-help").addEventListener("toggle", () => {
     if (byId("share-searching").hidden) show();

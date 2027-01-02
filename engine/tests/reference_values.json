@@ -428,5 +428,47 @@
    "scattering": 2.5089797933752265,
    "absorption": 0.3210909807232855
   }
+ ],
+ "barrier": [
+  {
+   "height": 3.2,
+   "mass": 0.5,
+   "thickness": 1.2,
+   "voltage": 1.0,
+   "energy": 0.1,
+   "crossing": 1.5772456229026248e-06
+  },
+  {
+   "height": 3.2,
+   "mass": 0.5,
+   "thickness": 2.0,
+   "voltage": 0.5,
+   "energy": 0.3,
+   "crossing": 1.670392480434918e-10
+  },
+  {
+   "height": 3.2,
+   "mass": 0.5,
+   "thickness": 4.0,
+   "voltage": 2.5,
+   "energy": 0.2,
+   "crossing": 8.589005345004861e-17
+  },
+  {
+   "height": 1.5,
+   "mass": 0.11,
+   "thickness": 5.128,
+   "voltage": 1.1,
+   "energy": 0.05,
+   "crossing": 8.331556448342253e-08
+  },
+  {
+   "height": 2.8,
+   "mass": 0.35,
+   "thickness": 2.3,
+   "voltage": 3.0,
+   "energy": 1.0,
+   "crossing": 0.0016318556118872407
+  }
  ]
 }

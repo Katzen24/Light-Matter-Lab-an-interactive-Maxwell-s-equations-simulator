@@ -1,5 +1,7 @@
 import { getBuffers, getJson } from "./api.js";
+import { benchTitle } from "./bench.js";
 import { materials } from "./boot.js";
+import { chipTitle } from "./chip.js";
 import { fixed, percent } from "./format.js";
 import { t } from "./i18n.js";
 import { COLOURS } from "./plots.js";
@@ -17,8 +19,10 @@ export function inText(key) {
 }
 
 export const loadStack = (state, signal) => (hasStack(state) ? getJson("api/stack", physics(state), signal) : Promise.resolve(null));
-export const loadField = (state, slot, signal) => getBuffers("api/field", physics(state), `${slot}-field`, signal);
-export const loadMovie = (state, slot, signal) => getBuffers("api/movie", physics(state), `${slot}-movie`, signal);
+export const loadSketch = (state, shape, slot, signal) => getBuffers("api/sketch", { ...physics(state), shape }, `${slot}-sketch`, signal);
+export const loadField = (state, shape, slot, signal) => getBuffers("api/field", { ...physics(state), shape }, `${slot}-field`, signal);
+export const loadMovie = (state, shape, slot, signal) => getBuffers("api/movie", { ...physics(state), shape }, `${slot}-movie`, signal);
+export const isStrip = (state) => ["guide", "guides"].includes(sceneOf(state));
 
 export function colourName(nm) {
   if (nm < 450) return t("violet");
@@ -31,6 +35,8 @@ export function colourName(nm) {
 }
 
 export function viewTitle(state) {
+  if (state.mode === "bench") return benchTitle(state);
+  if (state.mode === "chip") return chipTitle(state);
   const values = own(state);
   const nm = values.wavelength;
   switch (sceneOf(state)) {
@@ -87,6 +93,9 @@ const ROWS = {
   hop: [() => t("Distance to change guide"), micron],
   scattering: [() => t("Scattering efficiency"), plain],
   absorption: [() => t("Absorption efficiency"), (value) => fixed(Math.max(0, value), 3)],
+  bench_focus: [() => t("Focus, from the lamp"), micron],
+  direction: [() => t("Direction at the end"), degrees],
+  leaves: [() => t("Leaves by the right"), percent],
   delay: [() => t("Delay"), (value) => `${plain(value)} fs`],
   group_index: [() => t("Group index"), index],
   phase_index: [() => t("Refractive index"), index],
@@ -163,6 +172,28 @@ function stackCharts(state, stack, field) {
 function line(curves, key, name, colour, dash = false) {
   const [x, y] = curves[key];
   return { name, x, y, colour, dash };
+}
+
+export function benchCharts(rays, field) {
+  const { sweep } = rays;
+  const line_ = (key, name, colour) => {
+    const known = sweep.filter((entry) => entry[key] !== null);
+    return { name, x: known.map(({ wavelength }) => wavelength), y: known.map((entry) => entry[key]), colour };
+  };
+  const found = [];
+  for (const [key, title, colour] of [["focus", t("Where each colour focuses, µm from the lamp"), COLOURS.blue], ["direction", t("Direction of each colour at the end, degrees"), COLOURS.orange]]) {
+    const curve = line_(key, t("Rays"), colour);
+    if (curve.y.length < 3) continue;
+    const [least, most] = [Math.min(...curve.y), Math.max(...curve.y)];
+    if (key === "direction" && most - least < 0.01) continue;
+    const room = 0.12 * (most - least) + 1e-3;
+    found.push({ title, xLabel: t("wavelength, nm"), series: [curve], low: curve.x[0], high: curve.x.at(-1), floor: least - room, top: most + room, tight: true });
+  }
+  if (field?.meta.curves.axis) {
+    const [x, y] = field.meta.curves.axis;
+    found.push({ title: t("Brightest point at each distance, waves"), xLabel: t("distance from the lamp, µm"), series: [{ name: t("Simulation"), x, y, colour: COLOURS.blue }], low: x[0], high: x.at(-1) });
+  }
+  return found;
 }
 
 export function charts(state, stack, field) {

@@ -1,3 +1,4 @@
+use std::convert::Infallible;
 use std::f64::consts::{PI, TAU};
 use std::time::Instant;
 
@@ -13,21 +14,26 @@ use crate::fdtd::{
 };
 use crate::films::{normal_wavenumber, Polarisation, Stack};
 use crate::geometry::{Axis, Geometry, Shape};
+use crate::job::{Forecast, Job};
 use crate::materials::{Material, LONGEST_NM, SHORTEST_NM};
 use crate::measure::{degrees, far_field, highest, phase_slope, refined_peak, width_at_half};
 use crate::modes::{coupling_length, Slab};
+use crate::optics::{Bench, BENCH_HALF, BENCH_LENGTH};
 
 pub const LIGHT_UM_PER_FS: f64 = 0.299_792_458;
 pub const STEEPEST_BEAM: f64 = 70.0;
 pub const MOST_FILMS: usize = 40;
 const MOST_WORK: f64 = 5e9;
+const MOST_FINE_WORK: f64 = 1.5e10;
+const FINE_POINTS: f64 = 30.0;
 const FEWEST_POINTS: f64 = 9.0;
 const PML_CELLS: usize = 16;
 const MOST_CELLS: f64 = 2.6e6;
-const VIEW_POINTS: usize = 620;
+const VIEW_POINTS: usize = 1000;
 const MOVIE_POINTS: usize = 270;
 const MOVIE_FRAMES: usize = 128;
 const FAR_ANGLES: usize = 1441;
+const PATH_ROWS: usize = 40;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Light {
@@ -116,7 +122,7 @@ pub struct Movie {
     pub peak: f64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Report {
     pub cells_x: usize,
     pub cells_y: usize,
@@ -141,6 +147,12 @@ pub struct Solution {
     pub curves: Vec<Curve>,
 }
 
+impl Solution {
+    pub fn drawing(picture: Picture) -> Self {
+        Self { report: Report::default(), picture, movie: Movie::default(), rows: Vec::new(), curves: Vec::new() }
+    }
+}
+
 pub struct Plan {
     pub grid: Grid,
     pub geometry: Geometry,
@@ -151,6 +163,7 @@ pub struct Plan {
     pub densest: f64,
     pub source: Source,
     pub run: Run,
+    pub frame: Option<f64>,
 }
 
 #[derive(Clone, Copy)]
@@ -158,6 +171,23 @@ struct Window {
     left: f64,
     right: f64,
     half_height: f64,
+    frame: Option<f64>,
+}
+
+const TALLEST: f64 = 1.5;
+
+impl Window {
+    fn new(left: f64, right: f64, half_height: f64) -> Self {
+        Self { left, right, half_height, frame: None }
+    }
+
+    fn fill(self, shape: Option<f64>, needed: f64) -> Self {
+        let Some(shape) = shape else { return self };
+        let shown =
+            (0.5 * (self.left + self.right) / shape).clamp(needed.min(self.half_height), TALLEST * self.half_height);
+        let right = self.right.max(2.0 * shape * shown - self.left);
+        Self { right, half_height: self.half_height.max(shown), frame: Some(shown), ..self }
+    }
 }
 
 fn slot(materials: &mut Vec<&'static Material>, wanted: &'static Material) -> usize {
@@ -230,16 +260,25 @@ pub fn source_column(grid: &Grid) -> usize {
     grid.pml + 4
 }
 
+fn travel(grid: &Grid, geometry: &Geometry, materials: &[&'static Material], wavelength: f64, angle: f64) -> f64 {
+    let indices: Vec<f64> =
+        materials.iter().map(|material| material.index(wavelength).map_or(1.0, |index| index.re.max(1.0))).collect();
+    let row = |n: usize| -> f64 {
+        let y = grid.y(n * (grid.ny - 1) / PATH_ROWS);
+        (0..grid.nx).map(|i| indices[geometry.material_at(grid.x(i), y)] * grid.dx).sum()
+    };
+    (0..=PATH_ROWS).map(row).fold(0.0, f64::max) / angle.cos()
+}
+
 fn rise(wavelength: f64) -> Envelope {
     Envelope::Steady { rise: 6.0 * wavelength }
 }
 
 impl Plan {
-    fn run_for(grid: &Grid, wavelength: f64, period: usize, densest: f64) -> Run {
-        let width = grid.nx as f64 * grid.dx;
-        let least = 8 + (width * densest / wavelength).ceil() as usize;
+    fn run_for(grid: &Grid, wavelength: f64, period: usize, path: f64) -> Run {
+        let least = 8 + (path / wavelength).ceil() as usize;
         let one = (grid.nx * grid.ny * period) as f64;
-        Run { period, least, most: ((2.0 * MOST_WORK / one) as usize).clamp(least + 4, 240), tolerance: 1e-3 }
+        Run { period, least, most: ((2.0 * MOST_FINE_WORK / one) as usize).clamp(least + 4, 240), tolerance: 1e-3 }
     }
 
     pub fn incident_power(&self) -> f64 {
@@ -251,22 +290,40 @@ impl Plan {
         (self.grid.nx * self.grid.ny * self.run.period * self.run.least) as f64
     }
 
-    pub fn solve(&self) -> (Phasors, Settled, Solver) {
+    fn solver(&self) -> Solver {
         let setup = Setup { grid: self.grid, geometry: &self.geometry, media: &self.media };
-        let mut solver = Solver::new(&setup, self.polarisation, Some(self.source.clone()));
-        let (phasors, settled) = solver.settle(&self.run, |_| {});
+        Solver::new(&setup, self.polarisation, Some(self.source.clone()))
+    }
+
+    pub fn solve(&self) -> (Phasors, Settled, Solver) {
+        let mut solver = self.solver();
+        let Ok((phasors, settled)) = solver.settle(&self.run, self.run.period, |_, _| Ok::<(), Infallible>(()));
         (phasors, settled, solver)
     }
 
-    fn record(&self) -> (Phasors, Report, Picture, Movie) {
+    fn sketch(&self, job: &Job) -> Result<(), EngineError> {
+        if job.sketch {
+            return Err(job.keep(self.picture(None)));
+        }
+        job.monitor.check()
+    }
+
+    fn record(&self, job: &Job) -> Result<(Phasors, Report, Picture, Movie), EngineError> {
         let started = Instant::now();
-        let setup = Setup { grid: self.grid, geometry: &self.geometry, media: &self.media };
-        let mut solver = Solver::new(&setup, self.polarisation, Some(self.source.clone()));
+        self.sketch(job)?;
+        let mut solver = self.solver();
+        job.monitor.prepared();
         let every = (self.run.period / 8).max((self.run.least * self.run.period).div_ceil(MOVIE_FRAMES)).max(1);
-        let mut camera = Camera::new(&self.grid, every);
-        let (phasors, settled) = solver.settle(&self.run, |solver| camera.look(solver, MOVIE_FRAMES));
+        let mut camera = Camera::new(self, every);
+        let mut forecast = Forecast::new(self.run);
+        let (phasors, settled) = solver.settle(&self.run, every, |solver, settled| {
+            camera.look(solver, MOVIE_FRAMES);
+            job.monitor.advance(solver.step, forecast.steps(settled))
+        })?;
+        job.monitor.solved();
         let report = self.report(&solver, settled, started);
-        (phasors.clone(), report, self.picture(&phasors), camera.movie())
+        let picture = self.picture(Some(&phasors));
+        Ok((phasors, report, picture, camera.movie()))
     }
 
     fn report(&self, solver: &Solver, settled: Settled, started: Instant) -> Report {
@@ -287,36 +344,43 @@ impl Plan {
         }
     }
 
-    fn picture(&self, phasors: &Phasors) -> Picture {
+    fn area(&self) -> Area {
         let grid = &self.grid;
-        let area = visible(grid);
+        let mut area = visible(grid);
+        if let Some(half) = self.frame {
+            area.rows = area.rows.start.max(grid.row(-half))..area.rows.end.min(grid.row(half) + 1);
+        }
+        area
+    }
+
+    fn picture(&self, phasors: Option<&Phasors>) -> Picture {
+        let grid = &self.grid;
+        let area = self.area();
         let stride = (area.columns.len().max(area.rows.len())).div_ceil(VIEW_POINTS).max(1);
         let columns: Vec<_> = area.columns.step_by(stride).collect();
         let rows: Vec<_> = area.rows.step_by(stride).collect();
-        let mut picture = Picture {
+        let part = |pick: fn(Complex64) -> f64| -> Vec<f32> {
+            let value = |i: usize, j: usize| phasors.map_or(0.0, |phasors| pick(phasors.at(i, j)) as f32);
+            rows.iter().flat_map(|&j| columns.iter().map(move |&i| value(i, j))).collect()
+        };
+        let bodies = |j: &usize| -> Vec<u32> {
+            columns.iter().map(|&i| self.geometry.material_at(grid.x(i), grid.y(*j)) as u32).collect()
+        };
+        Picture {
             x0: grid.x(columns[0]),
             y0: grid.y(rows[0]),
             spacing: stride as f64 * grid.dx,
             width: columns.len(),
             height: rows.len(),
-            re: Vec::with_capacity(columns.len() * rows.len()),
-            im: Vec::with_capacity(columns.len() * rows.len()),
-            material: Vec::with_capacity(columns.len() * rows.len()),
+            re: part(|value| value.re),
+            im: part(|value| value.im),
+            material: rows.par_iter().flat_map_iter(bodies).collect(),
             legend: self
                 .materials
                 .iter()
                 .map(|material| (material.key, material.index(self.wavelength).unwrap_or_default()))
                 .collect(),
-        };
-        for &j in &rows {
-            for &i in &columns {
-                let value = phasors.at(i, j);
-                picture.re.push(value.re as f32);
-                picture.im.push(value.im as f32);
-                picture.material.push(self.geometry.material_at(grid.x(i), grid.y(j)) as u32);
-            }
         }
-        picture
     }
 
     pub fn difference(&self, phasors: &Phasors, exact: impl Fn(&[f64], &[f64]) -> Vec<Complex64>) -> f64 {
@@ -358,8 +422,8 @@ struct Camera {
 }
 
 impl Camera {
-    fn new(grid: &Grid, every: usize) -> Self {
-        let area = visible(grid);
+    fn new(plan: &Plan, every: usize) -> Self {
+        let area = plan.area();
         let stride = (area.columns.len().max(area.rows.len())).div_ceil(MOVIE_POINTS).max(1);
         Self {
             every,
@@ -375,7 +439,7 @@ impl Camera {
             return;
         }
         let nx = solver.grid.nx;
-        let frame = self.rows.iter().flat_map(|j| self.columns.iter().map(move |i| solver.out[j * nx + i] as f32));
+        let frame = self.rows.iter().flat_map(|j| self.columns.iter().map(move |i| solver.out[j * nx + i]));
         self.values.push(frame.collect());
         self.times.push(solver.time() / LIGHT_UM_PER_FS);
     }
@@ -397,11 +461,19 @@ fn affordable<T>(
     light: &Light,
     build: impl Fn(&Light) -> Result<(Plan, T), EngineError>,
 ) -> Result<(Plan, T), EngineError> {
+    within(light, if light.points > FINE_POINTS { MOST_FINE_WORK } else { MOST_WORK }, build)
+}
+
+fn within<T>(
+    light: &Light,
+    most: f64,
+    build: impl Fn(&Light) -> Result<(Plan, T), EngineError>,
+) -> Result<(Plan, T), EngineError> {
     let mut light = *light;
     loop {
         let built = build(&light);
         let heavy = match &built {
-            Ok((plan, _)) => plan.work() > MOST_WORK,
+            Ok((plan, _)) => plan.work() > most,
             Err(EngineError::TooLarge { .. }) => true,
             Err(_) => false,
         };
@@ -412,7 +484,12 @@ fn affordable<T>(
     }
 }
 
-pub fn stack_plan(plan: &StackPlan, light: &Light, angle: f64) -> Result<(Plan, (Stack, Beam)), EngineError> {
+pub fn stack_plan(
+    plan: &StackPlan,
+    light: &Light,
+    angle: f64,
+    shape: Option<f64>,
+) -> Result<(Plan, (Stack, Beam)), EngineError> {
     let wavelength = light.check()?;
     let angle = check_range("the angle of a beam in degrees", angle, 0.0, STEEPEST_BEAM)?.to_radians();
     let stack = plan.at(wavelength)?;
@@ -432,13 +509,26 @@ pub fn stack_plan(plan: &StackPlan, light: &Light, angle: f64) -> Result<(Plan, 
     let k0 = TAU / wavelength;
     let local = wavelength / stack.incident;
     let waist = 3.0 * local;
-    let left = 4.5 * local;
-    let half_height = (left * angle.tan() + 2.3 * waist / angle.cos()).max(2.4 * wavelength);
+    let tall = |left: f64| (left * angle.tan() + 2.3 * waist / angle.cos()).max(2.4 * wavelength);
+    let nearest = 4.5 * local;
     let depth = stack.thickness();
     let after = if plan.exit.is_metal() { 0.6 * wavelength } else { 4.0 * wavelength };
-    let natural = left + depth + after;
-    let right = depth + after + (2.3 * half_height - natural).clamp(0.0, 3.0 * wavelength);
-    let window = Window { left, right, half_height };
+    let window = match shape {
+        None => {
+            let natural = nearest + depth + after;
+            let right = depth + after + (2.3 * tall(nearest) - natural).clamp(0.0, 3.0 * wavelength);
+            Window::new(nearest, right, tall(nearest))
+        }
+        Some(shape) => {
+            let shown = 1.45 * waist / angle.cos();
+            let width = (2.0 * shape * shown).max(nearest + depth + after);
+            let before = if plan.exit.is_metal() { width - depth - after } else { 0.45 * (width - depth) };
+            let highest = 22.0 * local - 2.3 * waist / angle.cos();
+            let left = before.min(highest / angle.tan().max(1e-3)).max(nearest);
+            let half_height = tall(left).max(0.5 * width / shape);
+            Window { left, right: (width - left).max(depth + after), half_height, frame: Some(0.5 * width / shape) }
+        }
+    };
     let (grid, period) = grid_for(&window, dx, wavelength, densest.min(2.0), true)?;
     let mut faces = vec![0.0];
     for (_, thickness) in &stack.films {
@@ -447,11 +537,16 @@ pub fn stack_plan(plan: &StackPlan, light: &Light, angle: f64) -> Result<(Plan, 
     let span = 6.0 * grid.ny as f64 * dx;
     let beam = Beam::gaussian(stack.incident * k0, angle, waist, span);
     let source = Source::beam(&grid, source_column(&grid), &beam, stack.incident, light.polarisation, rise(wavelength));
-    let run = Plan::run_for(&grid, wavelength, period, densest);
-    let media = steady_media(&materials, wavelength, grid.dt)?;
     let geometry = Geometry::Layers { axis: Axis::X, faces, materials: order };
+    let path = travel(&grid, &geometry, &materials, wavelength, angle);
+    let run = Plan::run_for(&grid, wavelength, period, path);
+    let media = steady_media(&materials, wavelength, grid.dt)?;
+    let frame = window.frame;
     let polarisation = light.polarisation;
-    Ok((Plan { grid, geometry, materials, media, polarisation, wavelength, densest, source, run }, (stack, beam)))
+    Ok((
+        Plan { grid, geometry, materials, media, polarisation, wavelength, densest, source, run, frame },
+        (stack, beam),
+    ))
 }
 
 pub fn stack_field(
@@ -526,13 +621,13 @@ pub fn stack_shares(plan: &Plan, phasors: &Phasors, depth: f64) -> (f64, f64) {
     (reflected, transmitted)
 }
 
-pub fn layers(plan: &StackPlan, light: &Light, angle: f64) -> Result<Solution, EngineError> {
-    let (job, (stack, beam)) = affordable(light, |light| stack_plan(plan, light, angle))?;
+pub fn layers(plan: &StackPlan, light: &Light, angle: f64, task: &Job) -> Result<Solution, EngineError> {
+    let (job, (stack, beam)) = affordable(light, |light| stack_plan(plan, light, angle, task.shape))?;
     let k0 = TAU / job.wavelength;
     let polarisation = light.polarisation;
     let ideal = stack.at_angle(k0, angle.to_radians(), polarisation);
     let (r, t) = exact_shares(&job, &stack, &beam);
-    let (phasors, report, picture, movie) = job.record();
+    let (phasors, report, picture, movie) = job.record(task)?;
     let (seen_r, seen_t) = stack_shares(&job, &phasors, stack.thickness());
     let difference = job.difference(&phasors, |x, y| stack_field(&stack, k0, &beam, polarisation, x, y));
     let rows = vec![
@@ -568,26 +663,28 @@ fn open_plan(
     window: Window,
     dx: f64,
     entry: &'static Material,
-    waist: f64,
+    (waist, angle): (f64, f64),
 ) -> Result<(Plan, Beam), EngineError> {
     let wavelength = light.wavelength_nm * 1e-3;
     let densest = index_of(materials, wavelength)?;
     let (grid, period) = grid_for(&window, dx, wavelength, densest.min(2.0), true)?;
     let index = entry.index(wavelength)?.re;
-    let beam = Beam::gaussian(TAU / wavelength * index, 0.0, waist, 6.0 * grid.ny as f64 * dx);
+    let beam = Beam::gaussian(TAU / wavelength * index, angle, waist, 6.0 * grid.ny as f64 * dx);
     let source = Source::beam(&grid, source_column(&grid), &beam, index, light.polarisation, rise(wavelength));
-    let run = Plan::run_for(&grid, wavelength, period, densest);
+    let path = travel(&grid, geometry, materials, wavelength, angle);
+    let run = Plan::run_for(&grid, wavelength, period, path);
+    let frame = window.frame;
     let media = steady_media(materials, wavelength, grid.dt)?;
     let polarisation = light.polarisation;
     let (geometry, materials) = (geometry.clone(), materials.to_vec());
-    Ok((Plan { grid, geometry, materials, media, polarisation, wavelength, densest, source, run }, beam))
+    Ok((Plan { grid, geometry, materials, media, polarisation, wavelength, densest, source, run, frame }, beam))
 }
 
 fn in_degrees(angles: &[f64]) -> Vec<f64> {
     angles.iter().map(|angle| degrees(*angle)).collect()
 }
 
-pub fn slits(slits: &Slits, light: &Light) -> Result<Solution, EngineError> {
+pub fn slits(slits: &Slits, light: &Light, task: &Job) -> Result<Solution, EngineError> {
     let wavelength = light.check()?;
     let width = check_range("the slit width in nm", slits.width_nm, 100.0, 4000.0)? * 1e-3;
     let spacing = check_range("the slit spacing in nm", slits.spacing_nm, 200.0, 8000.0)? * 1e-3;
@@ -599,11 +696,9 @@ pub fn slits(slits: &Slits, light: &Light) -> Result<Solution, EngineError> {
     let reach = 0.5 * ((count - 1.0) * spacing + width);
     let waist = (1.6 * reach).max(2.0 * wavelength);
     let thickness = 0.25 * wavelength;
-    let window = Window {
-        left: 2.0 * wavelength,
-        right: 12.0 * wavelength,
-        half_height: (1.7 * waist).max(reach + 4.0 * wavelength).max(6.0 * wavelength),
-    };
+    let half_height = (1.7 * waist).max(reach + 4.0 * wavelength).max(6.0 * wavelength);
+    let window = Window::new(2.0 * wavelength, 12.0 * wavelength, half_height)
+        .fill(task.shape, (1.1 * waist).max(reach + 2.0 * wavelength));
     let materials = vec![Material::find("air")?, Material::find("conductor")?];
     let centres: Vec<f64> = (0..slits.count).map(|n| (n as f64 - 0.5 * (count - 1.0)) * spacing).collect();
     let mut shapes = vec![(Shape::Box { x: (0.0, thickness), y: (-1e3, 1e3) }, 1)];
@@ -613,10 +708,10 @@ pub fn slits(slits: &Slits, light: &Light) -> Result<Solution, EngineError> {
     let air = Material::find("air")?;
     let (job, _) = affordable(light, |light| {
         let dx = wavelength / (1.2 * light.points);
-        open_plan(light, &materials, &geometry, window, width / (width / dx).ceil(), air, waist)
+        open_plan(light, &materials, &geometry, window, width / (width / dx).ceil(), air, (waist, 0.0))
     })?;
     let omega = TAU / wavelength;
-    let (phasors, report, picture, movie) = job.record();
+    let (phasors, report, picture, movie) = job.record(task)?;
     let incident = job.incident_power();
     let column = job.grid.column(thickness) + 2;
     let (angles, power) = far_curve(&phasors, column, omega, incident);
@@ -678,7 +773,7 @@ pub struct Ridges {
     pub depth_nm: f64,
 }
 
-pub fn grating(ridges: &Ridges, light: &Light) -> Result<Solution, EngineError> {
+pub fn grating(ridges: &Ridges, light: &Light, task: &Job) -> Result<Solution, EngineError> {
     let wavelength = light.check()?;
     let period = check_range("the grating period in nm", ridges.period_nm, 300.0, 6000.0)? * 1e-3;
     let depth = check_range("the groove depth in nm", ridges.depth_nm, 0.0, 2000.0)? * 1e-3;
@@ -687,7 +782,8 @@ pub fn grating(ridges: &Ridges, light: &Light) -> Result<Solution, EngineError> 
     }
     let index = ridges.material.index(wavelength)?.re;
     let waist = (2.6 * period).max(4.0 * wavelength);
-    let window = Window { left: 3.0 * wavelength / index, right: depth + 11.0 * wavelength, half_height: 2.2 * waist };
+    let window =
+        Window::new(3.0 * wavelength / index, depth + 11.0 * wavelength, 2.2 * waist).fill(task.shape, 1.2 * waist);
     let materials = vec![Material::find("air")?, ridges.material];
     let mut shapes = vec![(Shape::Box { x: (-1e3, 0.0), y: (-1e3, 1e3) }, 1)];
     let teeth = (1.4 * window.half_height / period).ceil() as i64 + 1;
@@ -699,10 +795,10 @@ pub fn grating(ridges: &Ridges, light: &Light) -> Result<Solution, EngineError> 
     let (job, _) = affordable(light, |light| {
         let dx = wavelength / (index.max(1.2) * light.points);
         let dx = 0.25 * period / (0.25 * period / dx).ceil();
-        open_plan(light, &materials, &geometry, window, dx, ridges.material, waist)
+        open_plan(light, &materials, &geometry, window, dx, ridges.material, (waist, 0.0))
     })?;
     let omega = TAU / wavelength;
-    let (phasors, report, picture, movie) = job.record();
+    let (phasors, report, picture, movie) = job.record(task)?;
     let incident = job.incident_power();
     let column = job.grid.column(depth) + 2;
     let (angles, power) = far_curve(&phasors, column, omega, incident);
@@ -763,7 +859,7 @@ pub fn edge_ray(index: f64, radius: f64, thickness: f64, height: f64) -> Option<
     (slope < 0.0).then_some(point.0 - point.1 / slope - 0.5 * thickness)
 }
 
-pub fn lens(glass: &Glass, light: &Light) -> Result<Solution, EngineError> {
+pub fn lens(glass: &Glass, light: &Light, task: &Job) -> Result<Solution, EngineError> {
     let wavelength = light.check()?;
     let height = check_range("the lens height in µm", glass.height_um, 2.0, 12.0)?;
     let radius = check_range("the radius of curvature in µm", glass.radius_um, 0.52 * height, 40.0)?;
@@ -777,15 +873,16 @@ pub fn lens(glass: &Glass, light: &Light) -> Result<Solution, EngineError> {
     let back = focal * (1.0 - (index - 1.0) * thickness / (index * radius));
     let waist = 0.45 * height;
     let right = 0.5 * thickness + (1.8 * back).clamp(6.0 * wavelength, 16.0);
-    let window = Window { left: 0.5 * thickness + wavelength, right, half_height: 0.5 * height + 1.5 * wavelength };
+    let window = Window::new(0.5 * thickness + wavelength, right, 0.5 * height + 1.5 * wavelength)
+        .fill(task.shape, 0.5 * height + 0.6 * wavelength);
     let materials = vec![Material::find("air")?, glass.material];
     let shape = Shape::Lens { x: 0.0, y: 0.0, radius, thickness, height };
     let geometry = Geometry::Shapes { background: 0, shapes: vec![(shape, 1)] };
     let air = Material::find("air")?;
     let (job, _) = affordable(light, |light| {
-        open_plan(light, &materials, &geometry, window, wavelength / (index * light.points), air, waist)
+        open_plan(light, &materials, &geometry, window, wavelength / (index * light.points), air, (waist, 0.0))
     })?;
-    let (phasors, report, picture, movie) = job.record();
+    let (phasors, report, picture, movie) = job.record(task)?;
     let grid = &job.grid;
     let axis = grid.row(0.0);
     let edge = 0.5 * thickness;
@@ -839,7 +936,7 @@ impl Guide {
     }
 }
 
-pub fn guide(guide: &Guide, light: &Light) -> Result<Solution, EngineError> {
+pub fn guide(guide: &Guide, light: &Light, task: &Job) -> Result<Solution, EngineError> {
     let wavelength = light.check()?;
     let polarisation = light.polarisation;
     let slab = guide.slab(wavelength, polarisation)?;
@@ -855,7 +952,9 @@ pub fn guide(guide: &Guide, light: &Light) -> Result<Solution, EngineError> {
         _ => 14.0 * wavelength,
     };
     let half_height = (0.5 * body + tail).max(if gap.is_some() { 1.6 } else { 2.6 } * wavelength);
-    let window = Window { left: 0.0, right: length, half_height };
+    let window = Window::new(0.0, length, half_height);
+    let window = if gap.is_some() { window } else { window.fill(task.shape, half_height) };
+    let frame = window.frame;
     let materials = vec![guide.cladding, guide.core];
     let (faces, order) = match gap {
         Some(gap) => {
@@ -879,12 +978,13 @@ pub fn guide(guide: &Guide, light: &Light) -> Result<Solution, EngineError> {
         let source = Source::mode(&grid, column, &mode, offset, slab.k0, polarisation, permittivity, rise(wavelength));
         let run = Plan::run_for(&grid, wavelength, period, slab.core * 1.15);
         let (geometry, materials) = (geometry.clone(), materials.clone());
-        let plan = Plan { grid, geometry, materials, media, polarisation, wavelength, densest: slab.core, source, run };
+        let plan =
+            Plan { grid, geometry, materials, media, polarisation, wavelength, densest: slab.core, source, run, frame };
         Ok((plan, ()))
     })?;
     let grid = &job.grid;
     let column = job.source.column;
-    let (phasors, report, picture, movie) = job.record();
+    let (phasors, report, picture, movie) = job.record(task)?;
     let first = grid.column(grid.x(column) + 1.5 * wavelength);
     let columns: Vec<usize> = (first..grid.nx - grid.pml - 4).collect();
     let project = |i: usize, centre: f64| -> Complex64 {
@@ -946,10 +1046,10 @@ pub struct Rod {
     pub radius_nm: f64,
 }
 
-pub fn cylinder(rod: &Rod, light: &Light) -> Result<Solution, EngineError> {
-    let (job, (exact, beam)) = affordable(light, |light| cylinder_plan(rod, light))?;
+pub fn cylinder(rod: &Rod, light: &Light, task: &Job) -> Result<Solution, EngineError> {
+    let (job, (exact, beam)) = affordable(light, |light| cylinder_plan(rod, light, task.shape))?;
     let radius = rod.radius_nm * 1e-3;
-    let (phasors, report, picture, movie) = job.record();
+    let (phasors, report, picture, movie) = job.record(task)?;
     let lit = exact.lit_by(&beam);
     let difference = job.difference(&phasors, |x, y| cylinder_field(&lit, &beam, x, y));
     let grid = &job.grid;
@@ -990,7 +1090,7 @@ pub fn cylinder_field(lit: &crate::cylinder::CylinderField, beam: &Beam, x: &[f6
     y.par_iter().flat_map_iter(|y| x.iter().map(move |x| lit.total(beam, *x, *y))).collect()
 }
 
-pub fn cylinder_plan(rod: &Rod, light: &Light) -> Result<(Plan, (Cylinder, Beam)), EngineError> {
+pub fn cylinder_plan(rod: &Rod, light: &Light, shape: Option<f64>) -> Result<(Plan, (Cylinder, Beam)), EngineError> {
     let wavelength = light.check()?;
     let radius = check_range("the radius in nm", rod.radius_nm, 30.0, 3000.0)? * 1e-3;
     let permittivity = rod.material.permittivity(wavelength)?;
@@ -1000,11 +1100,9 @@ pub fn cylinder_plan(rod: &Rod, light: &Light) -> Result<(Plan, (Cylinder, Beam)
     let metal = rod.material.is_metal();
     let around = if metal { 1.1 } else { 3.5 } * wavelength;
     let waist = (1.5 * radius).max(2.0 * wavelength).min(1.2 * radius + 1.5 * wavelength);
-    let window = Window {
-        left: radius + 0.6 * around,
-        right: radius + 1.6 * around,
-        half_height: (radius + around).max(1.9 * waist),
-    };
+    let half_height = (radius + around).max(1.9 * waist);
+    let window = Window::new(radius + 0.6 * around, radius + 1.6 * around, half_height)
+        .fill(shape, (radius + 0.4 * around).max(1.2 * waist));
     let materials = vec![Material::find("air")?, rod.material];
     let shapes = vec![(Shape::Disc { x: 0.0, y: 0.0, radius }, 1)];
     let geometry = Geometry::Shapes { background: 0, shapes };
@@ -1013,7 +1111,7 @@ pub fn cylinder_plan(rod: &Rod, light: &Light) -> Result<(Plan, (Cylinder, Beam)
         let finest = if light.polarisation == Polarisation::S { 0.12 } else { 0.08 };
         dx = (finest / light.points).max(radius / 80.0).min(0.16 / light.points);
     }
-    let (job, beam) = open_plan(light, &materials, &geometry, window, dx, Material::find("air")?, waist)?;
+    let (job, beam) = open_plan(light, &materials, &geometry, window, dx, Material::find("air")?, (waist, 0.0))?;
     let exact = Cylinder::new(TAU / wavelength, radius, permittivity, light.polarisation);
     Ok((job, (exact, beam)))
 }
@@ -1061,20 +1159,21 @@ fn flat_delay(job: &Plan, length: f64, polarisation: Polarisation) -> f64 {
     let arrival = |block: usize| {
         let geometry = Geometry::Layers { axis: Axis::X, faces: vec![0.0, length], materials: vec![0, block, 0] };
         let setup = Setup { grid, geometry: &geometry, media: &job.media };
-        let mut solver = Solver::new(&setup, polarisation, Some(source.clone()));
+        let mut solver: Solver = Solver::new(&setup, polarisation, Some(source.clone()));
+        solver.listen(column, 1);
+        solver.advance(steps);
         let (mut top, mut total) = (0.0, 0.0);
-        for _ in 0..steps {
-            solver.advance();
-            let energy = solver.out[grid.nx + column].powi(2);
-            top += solver.time() * energy;
-            total += energy;
+        for (step, value) in solver.heard(1).iter().enumerate() {
+            top += (step + 1) as f64 * grid.dt * value * value;
+            total += value * value;
         }
         top / total
     };
-    arrival(1) - arrival(0)
+    let (slow, free) = rayon::join(|| arrival(1), || arrival(0));
+    slow - free
 }
 
-pub fn pulse(flash: &Flash, light: &Light) -> Result<Solution, EngineError> {
+pub fn pulse(flash: &Flash, light: &Light, task: &Job) -> Result<Solution, EngineError> {
     let started = Instant::now();
     let wavelength = light.check()?;
     let length = check_range("the block length in µm", flash.length_um, 1.0, 10.0)?;
@@ -1087,7 +1186,9 @@ pub fn pulse(flash: &Flash, light: &Light) -> Result<Solution, EngineError> {
     let centre = 3.2 * width;
     let dx = wavelength / (index * light.points);
     let half_height = 0.27 * length + 3.4 * wavelength;
-    let window = Window { left: 1.5 * wavelength, right: length + 3.0 * wavelength, half_height };
+    let window =
+        Window::new(1.5 * wavelength, length + 3.0 * wavelength, half_height).fill(task.shape, 0.6 * half_height);
+    let (half_height, frame) = (window.half_height, window.frame);
     let (mut grid, _) = grid_for(&window, dx, wavelength, 1.0, true)?;
     let materials = vec![Material::find("air")?, material];
     let media = materials.iter().map(|material| Medium::for_pulse(material)).collect::<Result<Vec<_>, _>>()?;
@@ -1101,20 +1202,22 @@ pub fn pulse(flash: &Flash, light: &Light) -> Result<Solution, EngineError> {
     let steps = ((centre + 3.2 * width + across + (group - 1.0) * length) / grid.dt).ceil() as usize;
     let run = Run { period: steps, least: 1, most: 1, tolerance: 1.0 };
     let polarisation = light.polarisation;
-    let job = Plan { grid, geometry, materials, media, polarisation, wavelength, densest: index, source, run };
-    let setup = Setup { grid, geometry: &job.geometry, media: &job.media };
-    let mut solver = Solver::new(&setup, polarisation, Some(job.source.clone()));
-    let mut camera = Camera::new(&grid, steps.div_ceil(MOVIE_FRAMES));
+    let job = Plan { grid, geometry, materials, media, polarisation, wavelength, densest: index, source, run, frame };
+    job.sketch(task)?;
+    let mut solver = job.solver();
+    task.monitor.prepared();
+    let every = steps.div_ceil(MOVIE_FRAMES);
+    let mut camera = Camera::new(&job, every);
     let column = grid.column(length + 0.5 * wavelength);
     let rows = [grid.row(0.5 * half_height), grid.row(-0.5 * half_height)];
-    let mut traces = [Vec::with_capacity(steps), Vec::with_capacity(steps)];
-    for _ in 0..steps {
-        solver.advance();
+    rows.iter().for_each(|row| solver.listen(column, *row));
+    while solver.step < steps {
+        solver.advance(every.min(steps - solver.step));
         camera.look(&solver, MOVIE_FRAMES);
-        for (trace, row) in traces.iter_mut().zip(rows) {
-            trace.push(solver.out[row * grid.nx + column]);
-        }
+        task.monitor.advance(solver.step, steps)?;
     }
+    task.monitor.solved();
+    let traces = rows.map(|row| solver.heard(row));
     let seen = flat_delay(&job, length, light.polarisation);
     let in_fs = |delay: f64| delay / LIGHT_UM_PER_FS;
     let rows = vec![
@@ -1133,10 +1236,71 @@ pub fn pulse(flash: &Flash, light: &Light) -> Result<Solution, EngineError> {
     let zero = Phasors {
         grid,
         sign: solver.sign,
-        out: solver.out.iter().map(|v| Complex64::new(*v, 0.0)).collect(),
+        out: solver.out.iter().map(|v| Complex64::new(f64::from(*v), 0.0)).collect(),
         along_x: Vec::new(),
         along_y: Vec::new(),
     };
     let report = job.report(&solver, settled, started);
-    Ok(Solution { report, picture: job.picture(&zero), movie: camera.movie(), rows, curves })
+    Ok(Solution { report, picture: job.picture(Some(&zero)), movie: camera.movie(), rows, curves })
+}
+
+const BENCH_POINTS: f64 = 18.0;
+const BENCH_TOLERANCE: f64 = 4e-3;
+const MOST_BENCH_WORK: f64 = 4e9;
+const LONGEST_BENCH: f64 = 1.3 * BENCH_LENGTH;
+const TALLEST_BENCH: f64 = 1.25 * BENCH_HALF;
+
+pub fn bench(bench: &Bench, light: &Light, task: &Job) -> Result<Solution, EngineError> {
+    let wavelength = light.check()?;
+    bench.check()?;
+    let (geometry, materials) = bench.geometry();
+    let densest = index_of(&materials, wavelength)?;
+    let air = Material::find("air")?;
+    let right = task.shape.map_or(BENCH_LENGTH, |shape| (2.0 * BENCH_HALF * shape).clamp(BENCH_LENGTH, LONGEST_BENCH));
+    let half_height = task.shape.map_or(BENCH_HALF, |shape| (0.5 * right / shape).clamp(BENCH_HALF, TALLEST_BENCH));
+    let window = Window::new(0.0, right, half_height);
+    let most = if light.points > FINE_POINTS { MOST_FINE_WORK } else { MOST_BENCH_WORK };
+    let asked = Light { points: light.points.min(BENCH_POINTS), ..*light };
+    let (mut job, _) = within(&asked, most, |light| {
+        let dx = wavelength / (densest.max(1.2) * light.points);
+        open_plan(light, &materials, &geometry, window, dx, air, (bench.waist(), bench.angle))
+    })?;
+    job.run.tolerance = BENCH_TOLERANCE;
+    let paths = bench.trace(light.wavelength_nm, light.polarisation, 201, true)?;
+    let rays = bench.read(&paths);
+    let (phasors, report, picture, movie) = job.record(task)?;
+    let grid = &job.grid;
+    let last = grid.nx - grid.pml - 3;
+    let rows: Vec<usize> = grid.inner_rows().collect();
+    let incident = job.incident_power();
+    let through = phasors.power_right(last, grid.inner_rows()) / incident;
+    let omega = TAU / wavelength;
+    let (angles, power) = far_curve(&phasors, last, omega, incident);
+    let total: f64 = power.iter().sum();
+    let sine = power.iter().zip(&angles).map(|(p, angle)| p * angle.sin()).sum::<f64>() / total;
+    let brightness = |i: usize| rows.iter().map(|&j| phasors.at(i, j).norm_sqr()).fold(0.0, f64::max);
+    let first = grid.column(bench.end() + 0.3).min(last - 1);
+    let along: Vec<f64> = (first..last).map(brightness).collect();
+    let peak = highest(&along);
+    let inside = rays.focus.is_some_and(|x| x < BENCH_LENGTH) && peak > 0 && peak + 1 < along.len();
+    let seen = inside.then(|| grid.x(first) + refined_peak(&along, peak) * grid.dx);
+    let spot = if inside {
+        let cut: Vec<f64> = rows.iter().map(|&j| phasors.at(first + peak, j).norm_sqr()).collect();
+        width_at_half(&cut, highest(&cut)).map(|cells| cells * grid.dx * 1e3)
+    } else {
+        None
+    };
+    let mut found = vec![
+        Row::new("bench_focus", bench.paraxial(light.wavelength_nm)?, rays.focus, seen),
+        Row::new("direction", None, rays.direction, (rays.aside < 0.02).then(|| degrees(sine.asin()))),
+        Row::new("leaves", None, Some(rays.through), Some(through)),
+    ];
+    if bench.pieces.is_empty() {
+        found.remove(0);
+    }
+    if spot.is_some() {
+        found.push(Row::new("spot", None, None, spot));
+    }
+    let curves = vec![Curve { key: "axis", x: (first..last).map(|i| grid.x(i)).collect(), y: along }];
+    Ok(Solution { report, picture, movie, rows: found, curves })
 }

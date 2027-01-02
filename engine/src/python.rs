@@ -1,18 +1,26 @@
 use std::collections::HashMap;
 use std::f64::consts::TAU;
 
-use pyo3::exceptions::PyValueError;
+use pyo3::create_exception;
+use pyo3::exceptions::{PyException, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
 
+use crate::barrier::{self, Barrier, Insulator, CHIPS, INSULATORS, MEASURED};
 use crate::error::{check_range, EngineError};
 use crate::films::{brewster_angle, critical_angle, decay_constant, Polarisation};
+use crate::job::Job;
 use crate::materials::{Material, LONGEST_NM, MATERIALS, SHORTEST_NM};
+use crate::optics::{self, Bench, Kind, Lamp, Path, Piece, Reading};
+use crate::packet::Electron;
 use crate::scenes::{self, Flash, Glass, Guide, Light, Ridges, Rod, Slits, Solution, StackPlan};
 use crate::validation;
 
 type Payload<'py> = (Bound<'py, PyDict>, Bound<'py, PyBytes>);
 type Films = Vec<(String, f64)>;
+type Pieces = Vec<(String, String, f64, f64, f64, f64, f64)>;
+
+create_exception!(light_engine, Stopped, PyException);
 
 const CURVE_POINTS: usize = 361;
 
@@ -60,7 +68,7 @@ impl Request {
         Material::find(self.word(key)?)
     }
 
-    fn solve(&self, scene: &str) -> Result<Solution, EngineError> {
+    fn solve(&self, scene: &str, job: &Job) -> Result<Solution, EngineError> {
         let light = Light {
             wavelength_nm: self.number("wavelength")?,
             polarisation: polarisation(self.word("polarisation")?)?,
@@ -69,7 +77,7 @@ impl Request {
         match scene {
             "layers" | "prisms" => {
                 let plan = plan(self.word("incident")?, &self.films, self.word("exit")?)?;
-                scenes::layers(&plan, &light, self.number("angle")?)
+                scenes::layers(&plan, &light, self.number("angle")?, job)
             }
             "slits" => {
                 let slits = Slits {
@@ -77,7 +85,7 @@ impl Request {
                     width_nm: self.number("width")?,
                     spacing_nm: self.number("spacing")?,
                 };
-                scenes::slits(&slits, &light)
+                scenes::slits(&slits, &light, job)
             }
             "grating" => {
                 let ridges = Ridges {
@@ -85,7 +93,7 @@ impl Request {
                     period_nm: self.number("period")?,
                     depth_nm: self.number("depth")?,
                 };
-                scenes::grating(&ridges, &light)
+                scenes::grating(&ridges, &light, job)
             }
             "lens" => {
                 let glass = Glass {
@@ -93,7 +101,7 @@ impl Request {
                     radius_um: self.number("curvature")?,
                     height_um: self.number("aperture")?,
                 };
-                scenes::lens(&glass, &light)
+                scenes::lens(&glass, &light, job)
             }
             "guide" | "guides" => {
                 let guide = Guide {
@@ -103,11 +111,11 @@ impl Request {
                     order: self.numbers.get("order").map_or(0, |order| *order as usize),
                     gap_nm: if scene == "guides" { Some(self.number("gap")?) } else { None },
                 };
-                scenes::guide(&guide, &light)
+                scenes::guide(&guide, &light, job)
             }
             "cylinder" => {
                 let rod = Rod { material: self.material("material")?, radius_nm: self.number("radius")? };
-                scenes::cylinder(&rod, &light)
+                scenes::cylinder(&rod, &light, job)
             }
             "pulse" => {
                 let flash = Flash {
@@ -115,7 +123,7 @@ impl Request {
                     length_um: self.number("length")?,
                     duration_fs: self.number("duration")?,
                 };
-                scenes::pulse(&flash, &light)
+                scenes::pulse(&flash, &light, job)
             }
             _ => Err(EngineError::UnknownOption { kind: "scene", value: scene.to_owned() }),
         }
@@ -206,16 +214,68 @@ impl PySolution {
     }
 }
 
-#[pyfunction]
-fn solve(
-    py: Python<'_>,
-    scene: &str,
-    numbers: HashMap<String, f64>,
-    words: HashMap<String, String>,
-    films: Films,
-) -> PyResult<PySolution> {
-    let request = Request { numbers, words, films };
-    Ok(PySolution { inner: py.detach(|| request.solve(scene))? })
+#[pyclass(name = "Task", frozen)]
+struct PyTask {
+    job: Job,
+}
+
+#[pymethods]
+impl PyTask {
+    #[new]
+    #[pyo3(signature = (shape = None, sketch = false))]
+    fn new(shape: Option<f64>, sketch: bool) -> PyResult<Self> {
+        if let Some(shape) = shape {
+            check_range("the shape of the window", shape, 0.4, 4.0)?;
+        }
+        Ok(Self { job: Job { shape, sketch, ..Job::default() } })
+    }
+
+    fn stop(&self) {
+        self.job.monitor.stop();
+    }
+
+    fn progress(&self) -> (f64, u64, u64) {
+        let progress = self.job.monitor.progress();
+        (progress.share, progress.step, progress.expected)
+    }
+
+    fn solve(
+        &self,
+        py: Python<'_>,
+        scene: &str,
+        numbers: HashMap<String, f64>,
+        words: HashMap<String, String>,
+        films: Films,
+    ) -> PyResult<PySolution> {
+        let request = Request { numbers, words, films };
+        self.run(py, || request.solve(scene, &self.job))
+    }
+
+    fn solve_bench(
+        &self,
+        py: Python<'_>,
+        numbers: HashMap<String, f64>,
+        words: HashMap<String, String>,
+        pieces: Pieces,
+    ) -> PyResult<PySolution> {
+        let (bench, light) = bench_of(&numbers, &words, &pieces)?;
+        self.run(py, || scenes::bench(&bench, &light, &self.job))
+    }
+}
+
+impl PyTask {
+    fn run(&self, py: Python<'_>, work: impl FnOnce() -> Result<Solution, EngineError> + Send) -> PyResult<PySolution> {
+        let inner = match py.detach(work) {
+            Err(EngineError::Stopped) => return Err(Stopped::new_err("the simulation was stopped")),
+            Err(EngineError::OnlySketched) => {
+                let picture = self.job.drawn().ok_or(EngineError::OnlySketched)?;
+                Solution::drawing(picture)
+            }
+            found => found?,
+        };
+        self.job.monitor.finished();
+        Ok(PySolution { inner })
+    }
 }
 
 #[pyfunction]
@@ -359,14 +419,255 @@ fn validate(py: Python<'_>) -> PyResult<Vec<Bound<'_, PyDict>>> {
         .collect()
 }
 
+fn bench_of(
+    numbers: &HashMap<String, f64>,
+    words: &HashMap<String, String>,
+    pieces: &Pieces,
+) -> PyResult<(Bench, Light)> {
+    let request = Request { numbers: numbers.clone(), words: words.clone(), films: Vec::new() };
+    let pieces = pieces
+        .iter()
+        .map(|(kind, material, x, y, height, form, tilt)| {
+            Ok(Piece {
+                kind: Kind::find(kind)?,
+                material: Material::find(material)?,
+                x: *x,
+                y: *y,
+                height: *height,
+                form: *form,
+                tilt: tilt.to_radians(),
+            })
+        })
+        .collect::<Result<Vec<_>, EngineError>>()?;
+    let lamp = match request.word("lamp")? {
+        "parallel" => Lamp::Parallel,
+        "point" => Lamp::Point,
+        other => return Err(EngineError::UnknownOption { kind: "lamp", value: other.to_owned() }.into()),
+    };
+    let bench = Bench { pieces, lamp, width: request.number("beam")?, angle: request.number("angle")?.to_radians() };
+    let light = Light {
+        wavelength_nm: request.number("wavelength")?,
+        polarisation: polarisation(request.word("polarisation")?)?,
+        points: request.number("points")?,
+    };
+    Ok((bench, light))
+}
+
+fn path_entry<'py>(py: Python<'py>, path: &Path) -> PyResult<Bound<'py, PyDict>> {
+    let entry = PyDict::new(py);
+    let short = |value: f64| (value * 1e4).round() / 1e4;
+    entry.set_item("wavelength", path.wavelength_nm)?;
+    entry.set_item("main", path.main)?;
+    entry.set_item("points", path.points.iter().map(|p| (short(p.0), short(p.1), short(p.2))).collect::<Vec<_>>())?;
+    entry.set_item("power", &path.power)?;
+    Ok(entry)
+}
+
+fn reading_entry<'py>(py: Python<'py>, reading: &Reading, wavelength: f64) -> PyResult<Bound<'py, PyDict>> {
+    let entry = PyDict::new(py);
+    entry.set_item("wavelength", wavelength)?;
+    entry.set_item("focus", reading.focus)?;
+    entry.set_item("direction", reading.direction)?;
+    entry.set_item("through", reading.through)?;
+    entry.set_item("aside", reading.aside)?;
+    Ok(entry)
+}
+
+#[pyfunction]
+#[pyo3(signature = (numbers, words, pieces, white, reflections, rays))]
+fn trace_bench<'py>(
+    py: Python<'py>,
+    numbers: HashMap<String, f64>,
+    words: HashMap<String, String>,
+    pieces: Pieces,
+    white: bool,
+    reflections: bool,
+    rays: usize,
+) -> PyResult<Bound<'py, PyDict>> {
+    let (bench, light) = bench_of(&numbers, &words, &pieces)?;
+    check_range("the number of rays", rays as f64, 1.0, 61.0)?;
+    let (low, high) = bench.range_nm();
+    let colours = if white { optics::WHITE_NM.to_vec() } else { vec![light.wavelength_nm] };
+    let (mut paths, mut readings) = (Vec::new(), Vec::new());
+    for wavelength in colours {
+        let found = bench.trace(wavelength, light.polarisation, rays, reflections)?;
+        paths.extend(found.iter().map(|path| path_entry(py, path)).collect::<PyResult<Vec<_>>>()?);
+        let fine = bench.trace(wavelength, light.polarisation, 201, true)?;
+        let entry = reading_entry(py, &bench.read(&fine), wavelength)?;
+        entry.set_item("paraxial", bench.paraxial(wavelength)?)?;
+        readings.push(entry);
+    }
+    let sweep: Vec<f64> = (0..=32).map(|n| 400.0 + 10.0 * f64::from(n)).filter(|nm| *nm > low && *nm < high).collect();
+    let curves = sweep
+        .iter()
+        .map(|nm| reading_entry(py, &bench.read(&bench.trace(*nm, light.polarisation, 101, false)?), *nm))
+        .collect::<PyResult<Vec<_>>>()?;
+    let answer = PyDict::new(py);
+    answer.set_item("paths", paths)?;
+    answer.set_item("readings", readings)?;
+    answer.set_item("sweep", curves)?;
+    answer.set_item("outlines", bench.pieces.iter().map(Piece::outline).collect::<Vec<_>>())?;
+    answer.set_item(
+        "indices",
+        bench
+            .pieces
+            .iter()
+            .map(|piece| Ok(piece.material.index(light.wavelength_nm * 1e-3)?.re))
+            .collect::<Result<Vec<_>, EngineError>>()?,
+    )?;
+    Ok(answer)
+}
+
+#[pyfunction]
+fn insulators(py: Python<'_>) -> PyResult<Vec<Bound<'_, PyDict>>> {
+    INSULATORS
+        .iter()
+        .map(|insulator| {
+            let entry = PyDict::new(py);
+            entry.set_item("key", insulator.key)?;
+            entry.set_item("name", insulator.name)?;
+            entry.set_item("permittivity", insulator.permittivity)?;
+            entry.set_item("barrier", insulator.barrier)?;
+            entry.set_item("mass", insulator.mass)?;
+            entry.set_item("source", insulator.source)?;
+            entry.set_item("link", insulator.link)?;
+            Ok(entry)
+        })
+        .collect()
+}
+
+#[pyfunction]
+fn chips(py: Python<'_>) -> PyResult<Vec<Bound<'_, PyDict>>> {
+    CHIPS
+        .iter()
+        .map(|chip| {
+            let entry = PyDict::new(py);
+            let insulator = Insulator::find(chip.insulator)?;
+            let thickness = chip.equivalent * insulator.permittivity / INSULATORS[0].permittivity;
+            entry.set_item("node", chip.node)?;
+            entry.set_item("year", chip.year)?;
+            entry.set_item("insulator", chip.insulator)?;
+            entry.set_item("equivalent", chip.equivalent)?;
+            entry.set_item("thickness", (thickness * 100.0).round() / 100.0)?;
+            entry.set_item("gate", chip.gate_nm)?;
+            entry.set_item("voltage", chip.voltage)?;
+            entry.set_item("current", Barrier::new(insulator, thickness, chip.voltage)?.current())?;
+            entry.set_item("source", chip.source)?;
+            entry.set_item("link", chip.link)?;
+            Ok(entry)
+        })
+        .collect()
+}
+
+#[pyfunction]
+fn measured(py: Python<'_>) -> PyResult<Vec<Bound<'_, PyDict>>> {
+    MEASURED
+        .iter()
+        .map(|point| {
+            let entry = PyDict::new(py);
+            entry.set_item("thickness", point.thickness)?;
+            entry.set_item("voltage", point.voltage)?;
+            entry.set_item("measured", point.current)?;
+            entry.set_item("model", Barrier::new(&INSULATORS[0], point.thickness, point.voltage)?.current())?;
+            entry.set_item("source", point.source)?;
+            entry.set_item("link", point.link)?;
+            Ok(entry)
+        })
+        .collect()
+}
+
+#[pyfunction]
+fn leakage<'py>(
+    py: Python<'py>,
+    insulator: &str,
+    thickness: f64,
+    voltage: f64,
+    length: f64,
+    width: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let insulator = Insulator::find(insulator)?;
+    let barrier = Barrier::new(insulator, thickness, voltage)?;
+    let area = check_range("the length of the gate in nm", length, 5.0, 500.0)?
+        * check_range("the width of the gate in nm", width, 5.0, 2000.0)?
+        * 1e-14;
+    let current = barrier.current();
+    let x: Vec<f64> = (0..=70).map(|n| 0.5 + 0.05 * f64::from(n)).collect();
+    let silica = &INSULATORS[0];
+    let (mine, usual) =
+        py.detach(|| (barrier::leakage_curve(insulator, voltage, &x), barrier::leakage_curve(silica, voltage, &x)));
+    let entry = PyDict::new(py);
+    entry.set_item("density", current)?;
+    entry.set_item("current", current * area)?;
+    entry.set_item("rate", current * area / barrier::CHARGE)?;
+    entry.set_item("power", current * voltage)?;
+    entry.set_item("equivalent", insulator.equivalent(thickness))?;
+    entry.set_item("crossing", barrier.crossing(barrier::FERMI).0)?;
+    entry.set_item("wkb", barrier.wkb(barrier::FERMI))?;
+    entry.set_item("sheet", barrier::sheet_density(insulator, thickness, voltage))?;
+    entry.set_item("waiting", barrier::sheet_density(insulator, thickness, voltage) * area)?;
+    entry.set_item("silica", Barrier::new(silica, insulator.equivalent(thickness).max(0.3), voltage)?.current())?;
+    entry.set_item("x", x)?;
+    entry.set_item("mine", mine?)?;
+    entry.set_item("usual", usual?)?;
+    Ok(entry)
+}
+
+#[pyfunction]
+fn electron<'py>(
+    py: Python<'py>,
+    insulator: &str,
+    thickness: f64,
+    voltage: f64,
+    energy: f64,
+    width: f64,
+) -> PyResult<Payload<'py>> {
+    let barrier = Barrier::new(Insulator::find(insulator)?, thickness, voltage)?;
+    let flight = py.detach(|| Electron { energy, width }.fly(&barrier))?;
+    let meta = PyDict::new(py);
+    meta.set_item("x", &flight.x)?;
+    meta.set_item("times", &flight.times)?;
+    meta.set_item("beyond", &flight.beyond)?;
+    meta.set_item("inside", &flight.inside)?;
+    meta.set_item("potential", flight.x.iter().map(|x| barrier.potential(*x)).collect::<Vec<_>>())?;
+    meta.set_item("crossed", flight.crossed)?;
+    meta.set_item("expected", flight.expected)?;
+    meta.set_item("single", flight.single)?;
+    meta.set_item("wkb", flight.wkb)?;
+    meta.set_item("total", flight.total)?;
+    meta.set_item("speed", flight.speed)?;
+    meta.set_item("cells", flight.cells)?;
+    meta.set_item("steps", flight.steps)?;
+    meta.set_item("cell_nm", flight.cell_nm)?;
+    meta.set_item("step_fs", flight.step_fs)?;
+    meta.set_item("mass", barrier::ELECTRODE_MASS)?;
+    meta.set_item("layout", vec![("re", "f32", flight.re.len()), ("im", "f32", flight.im.len())])?;
+    let mut bytes = Vec::with_capacity(8 * flight.re.len());
+    bytes.extend(floats(&flight.re));
+    bytes.extend(floats(&flight.im));
+    Ok((meta, PyBytes::new(py, &bytes)))
+}
+
 #[pymodule]
 fn light_engine(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("SHORTEST_NM", SHORTEST_NM)?;
     module.add("LONGEST_NM", LONGEST_NM)?;
     module.add("STEEPEST_BEAM", scenes::STEEPEST_BEAM)?;
     module.add("MOST_FILMS", scenes::MOST_FILMS)?;
+    module.add("BENCH_LENGTH", optics::BENCH_LENGTH)?;
+    module.add("BENCH_HALF", optics::BENCH_HALF)?;
+    module.add("MOST_PIECES", optics::MOST_PIECES)?;
+    module.add("FERMI", barrier::FERMI)?;
+    module.add("ELECTRODE_MASS", barrier::ELECTRODE_MASS)?;
+    module.add("DENSITY_MASS", barrier::DENSITY_MASS)?;
     module.add_class::<PySolution>()?;
-    module.add_function(wrap_pyfunction!(solve, module)?)?;
+    module.add_class::<PyTask>()?;
+    module.add("Stopped", module.py().get_type::<Stopped>())?;
+    module.add_function(wrap_pyfunction!(trace_bench, module)?)?;
+    module.add_function(wrap_pyfunction!(insulators, module)?)?;
+    module.add_function(wrap_pyfunction!(chips, module)?)?;
+    module.add_function(wrap_pyfunction!(measured, module)?)?;
+    module.add_function(wrap_pyfunction!(leakage, module)?)?;
+    module.add_function(wrap_pyfunction!(electron, module)?)?;
     module.add_function(wrap_pyfunction!(stack_facts, module)?)?;
     module.add_function(wrap_pyfunction!(stack_curves, module)?)?;
     module.add_function(wrap_pyfunction!(materials, module)?)?;

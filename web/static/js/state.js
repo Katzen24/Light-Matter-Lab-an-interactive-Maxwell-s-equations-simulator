@@ -1,4 +1,4 @@
-import { calm, choices, defaults, mostFilms, ranges } from "./boot.js";
+import { calm, choices, defaults, isWhole, mostFilms, mostPieces, ranges } from "./boot.js";
 
 const clamp = (value, low, high) => Math.min(high, Math.max(low, value));
 
@@ -12,11 +12,24 @@ export function readFilms(text) {
 }
 
 export const writeFilms = (films) => films.map(({ key, nm }) => `${key}:${nm}`).join(";");
+export function readPieces(text) {
+  return text
+    .split(";")
+    .map((part) => part.split(":"))
+    .filter((parts) => parts.length === 7 && choices.bench.piece_kind.includes(parts[0]) && choices.bench.piece_material.includes(parts[1]) && parts.slice(2).every((part) => part !== "" && Number.isFinite(Number(part))))
+    .slice(0, mostPieces)
+    .map(([kind, key, ...numbers]) => {
+      const [x, y, height, form, tilt] = numbers.map(Number);
+      return { kind, key, x, y, height, form, tilt };
+    });
+}
+
+export const writePieces = (pieces) => pieces.map(({ kind, key, x, y, height, form, tilt }) => [kind, key, ...[x, y, height, form, tilt].map((value) => Number(value.toFixed(2)))].join(":")).join(";");
 export const own = (state) => state[state.mode];
-export const sceneOf = (state) => own(state).scene ?? "layers";
+export const sceneOf = (state) => own(state).scene ?? state.mode;
 
 export function freshState() {
-  const state = { mode: "waves", ...structuredClone(defaults) };
+  const state = { mode: "bench", ...structuredClone(defaults) };
   if (calm) state.view.moving = false;
   return state;
 }
@@ -26,13 +39,14 @@ export function tidy(state) {
     const limits = ranges[group === "view" ? "look" : group];
     for (const [key, [low, high]] of Object.entries(limits)) {
       const value = clamp(state[group][key], low, high);
-      state[group][key] = Number.isInteger(defaults[group][key]) && key !== "angle" && key !== "gain" ? Math.round(value) : value;
+      state[group][key] = isWhole(group, key) ? Math.round(value) : Number(value.toPrecision(8));
     }
   }
   const { waves } = state;
   if (waves.count > 1) waves.spacing = Math.max(waves.spacing, waves.width + 50);
   waves.curvature = Math.max(waves.curvature, Math.ceil(5.3 * waves.aperture) / 10);
   state.layers.films = writeFilms(readFilms(state.layers.films));
+  state.bench.pieces = writePieces(readPieces(state.bench.pieces));
 }
 
 function readGroup(saved, allowed, target, usual) {
@@ -50,7 +64,7 @@ export function applyLink(state, link) {
   const saved = new URLSearchParams(link);
   const usual = freshState();
   const mode = saved.get("mode");
-  state.mode = defaults[mode] && mode !== "view" ? mode : "waves";
+  state.mode = defaults[mode] && mode !== "view" ? mode : "bench";
   Object.assign(state[state.mode], usual[state.mode]);
   state.view.show = usual.view.show;
   readGroup(saved, choices[state.mode], state[state.mode], defaults[state.mode]);
@@ -68,7 +82,15 @@ export function viewParams(state, { look = true } = {}) {
   return saved;
 }
 
-export const physicsKey = (state) => JSON.stringify(viewParams(state, { look: false }));
+const NOT_WAVES = ["view", "light", "reflections", "rays"];
+
+export function physicsKey(state) {
+  const params = viewParams(state, { look: false });
+  if (state.mode === "bench") for (const key of NOT_WAVES) delete params[key];
+  return JSON.stringify(params);
+}
+
+export const showsWaves = (state) => state.mode !== "chip" && (state.mode !== "bench" || state.bench.view !== "rays");
 
 export function readHash(hash) {
   const [first, second] = [freshState(), freshState()];

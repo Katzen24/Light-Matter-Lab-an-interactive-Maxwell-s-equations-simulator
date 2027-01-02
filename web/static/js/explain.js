@@ -2,6 +2,7 @@ import { materials } from "./boot.js";
 import { describeRow, inText, isPulse, nameOf, viewTitle } from "./data.js";
 import { button, element, facts, fixed, maths, percent, rich, scientific } from "./format.js";
 import { t } from "./i18n.js";
+import { benchText, chipText } from "./physics.js";
 import { own, readFilms, sceneOf } from "./state.js";
 
 const byKey = (field, key) => field?.meta.rows.find((row) => row.key === key);
@@ -236,7 +237,7 @@ const TEXTS = {
 
 export function resultsTable(state, rows) {
   const lines = rows.map((row) => describeRow(state, row));
-  const columns = [["ideal", t("Formula")], ["exact", rows.some((row) => row.key === "transmitted") ? t("Exact, this beam") : t("Exact")], ["simulated", t("Simulation")]].filter(([key]) => lines.some((row) => row[key]));
+  const columns = [["ideal", t("Formula")], ["exact", state.mode === "bench" ? t("Rays") : rows.some((row) => row.key === "transmitted") ? t("Exact, this beam") : t("Exact")], ["simulated", t("Simulation")]].filter(([key]) => lines.some((row) => row[key]));
   const table = element("table", undefined, "results");
   const head = element("tr");
   head.append(element("th", ""), ...columns.map(([, name]) => element("th", name)));
@@ -277,25 +278,28 @@ function sources(state, field) {
   return [t("Where the material data come from"), list];
 }
 
-export function explain(host, { state, field, stack }, openLimits) {
+export function explain(host, { state, field, stack, rays, chip }, openLimits) {
   const page = element("div");
-  const { words, sections, numbers } = TEXTS[sceneOf(state)](state, field, stack);
+  const optics = state.mode !== "chip";
+  const known = { bench: () => benchText(state, rays), chip: () => chipText(state, chip) }[state.mode];
+  const { words, sections, numbers } = known ? known() : TEXTS[sceneOf(state)](state, field, stack);
   page.append(element("h2", viewTitle(state)), ...words.map((text) => rich(text)));
   const add = ([title, ...parts]) => {
     const section = element("section");
     section.append(element("h3", title), ...parts);
     page.append(section);
   };
-  if (field) add([t("Theory and simulation"), resultsTable(state, field.meta.rows), ...rowNotes(state, field)]);
+  if (field && optics) add([t("Theory and simulation"), resultsTable(state, field.meta.rows), ...rowNotes(state, field)]);
   if (numbers?.length) add([t("In numbers"), facts(numbers)]);
   sections.forEach(add);
   const special = isPulse(state) || Boolean(field?.meta.materials.some(([, , k]) => k > 1e-9));
-  add(maxwell(state, special));
-  if (field) {
+  if (optics && (state.mode !== "bench" || field)) add(maxwell(state, special));
+  if (field && optics) {
     add(gridSection(field.meta.report, isPulse(state)));
-    add(sources(state, field));
+    if (state.mode !== "bench") add(sources(state, field));
   }
-  add([t("What this leaves out"), rich(t("Photons one by one, very intense light, magnetic materials and the third dimension are not here.")), button(t("See all the limits"), openLimits)]);
+  const left = optics ? t("Photons one by one, very intense light, magnetic materials and the third dimension are not here.") : t("Defects in the insulator, the levels inside the channel, other leaks of the transistor and heat are not here. This is a teaching model, not a tool to design chips.");
+  add([t("What this leaves out"), rich(left), button(t("See all the limits"), openLimits)]);
   host.replaceChildren(...page.childNodes);
 }
 
@@ -305,6 +309,9 @@ function rowNotes(state, field) {
   if (rows.some((row) => row.exact !== null) && rows.some((row) => row.key === "transmitted")) {
     notes.push(t("“Formula” is for an endless flat wave. “Exact, this beam” adds the formula over every direction inside the narrow beam of the picture, so it is the one to compare."));
   }
+  if (state.mode === "bench") {
+    notes.push(t("Rays and waves need not agree. Rays do not interfere, so between two flat faces they miss the echoes that add up or cancel, and the brightest point of a wide focus sits closer to the lens than where rays cross."));
+  }
   if (materials.get(own(state).rod)?.metal && sceneOf(state) === "cylinder" && own(state).polarisation === "p") {
     notes.push(t("A round metal drawn with square cells has small steps, and with this polarisation they absorb too much light. The error shrinks with the fine grid."));
   }
@@ -312,7 +319,7 @@ function rowNotes(state, field) {
 }
 
 export function comparison(host, panes) {
-  const ready = panes.filter((pane) => pane.field);
+  const ready = panes.filter((pane) => pane.fresh && !pane.special);
   if (ready.length < 2) return host.replaceChildren();
   const described = panes.map((pane) => new Map(pane.field.meta.rows.map((row) => [describeRow(pane.state, row).label, describeRow(pane.state, row).simulated])));
   const labels = [...new Set(described.flatMap((rows) => [...rows.keys()]))].filter((label) => described.some((rows) => rows.get(label)));

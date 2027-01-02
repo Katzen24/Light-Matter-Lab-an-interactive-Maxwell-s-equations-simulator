@@ -24,15 +24,28 @@ function ticks(low, high, count) {
 
 const label = (value) => (Math.abs(value) >= 1e4 ? value.toExponential(0) : `${value}`).replace("-", "−");
 
-export function lineChart(host, { name, xLabel, series, low, high, floor = 0, top, log = false, marker, dots = [], percent = false, onPick }) {
+const LETTER = 5.3;
+
+function wrapped(text, most) {
+  const lines = [""];
+  for (const word of text.split(" ")) {
+    const line = `${lines.at(-1)} ${word}`.trim();
+    if (line.length > most && lines.at(-1)) lines.push(word);
+    else lines[lines.length - 1] = line;
+  }
+  return lines;
+}
+
+export function lineChart(host, { name, xLabel, yLabel, series, low, high, floor = 0, top, log = false, marker, dots = [], percent = false, tight = false, onPick }) {
   const width = Math.max(150, host.clientWidth);
   const height = Math.max(90, host.clientHeight);
-  const pad = { left: 44, right: 10, top: 10, bottom: 34 };
+  const lines = wrapped(xLabel, Math.floor((width - 54) / LETTER));
+  const pad = { left: 44, right: 10, top: 10, bottom: 20 + 14 * lines.length };
   const right = width - pad.right;
   const base = height - pad.bottom;
   const all = series.flatMap(({ y }) => y);
   const ceiling = top ?? (Math.max(...all) * 1.05 || 1);
-  const bottom = log ? floor : Math.min(floor, ...all);
+  const bottom = log || tight ? floor : Math.min(floor, ...all);
   const scale = (v) => (log ? Math.log10(Math.max(v, 1e-300)) : v);
   const [from, to] = [scale(bottom), scale(ceiling)];
   const across = (x) => pad.left + ((right - pad.left) * (x - low)) / (high - low);
@@ -44,7 +57,7 @@ export function lineChart(host, { name, xLabel, series, low, high, floor = 0, to
     node("text", { x, y: base + 14, "text-anchor": x > right - 14 ? "end" : "middle" }, svg).textContent = label(value);
   }
   const levels = log
-    ? ticks(from, to, Math.min(to - from, Math.floor((base - pad.top) / 24))).filter(Number.isInteger).map((p) => [10 ** p, p === 0 ? "1" : p === -1 ? "0.1" : null, p])
+    ? ticks(from, to, Math.min(to - from, Math.floor((base - pad.top) / 24))).filter(Number.isInteger).map((p) => [10 ** p, { 0: "1", 1: "10", "-1": "0.1" }[p] ?? null, p])
     : ticks(bottom, ceiling, Math.floor((base - pad.top) / 30)).map((v) => [v, percent ? `${label(Number((100 * v).toFixed(6)))} %` : label(v)]);
   for (const [value, text, power] of levels) {
     node("line", { x1: pad.left, x2: right, y1: up(value), y2: up(value), stroke: GRID }, svg);
@@ -52,11 +65,14 @@ export function lineChart(host, { name, xLabel, series, low, high, floor = 0, to
     if (text) mark.textContent = text;
     else {
       mark.textContent = "10";
-      node("tspan", { dy: -4, "font-size": 8.5 }, mark).textContent = `−${-power}`;
+      node("tspan", { dy: -4, "font-size": 8.5 }, mark).textContent = `${power}`.replace("-", "−");
     }
   }
   node("line", { x1: pad.left, x2: right, y1: base, y2: base, stroke: AXIS }, svg);
-  node("text", { x: (pad.left + right) / 2, y: height - 4, "text-anchor": "middle" }, svg).textContent = xLabel;
+  const middle = (pad.left + right) / 2;
+  lines.forEach((line, n) => {
+    node("text", { x: middle, y: height - 4 - 14 * (lines.length - 1 - n), "text-anchor": "middle" }, svg).textContent = line;
+  });
   for (const { x, y, colour, dash } of series) {
     let pen = "M";
     const path = [];
@@ -76,6 +92,10 @@ export function lineChart(host, { name, xLabel, series, low, high, floor = 0, to
   for (const { x, y, colour } of dots) {
     if (Number.isFinite(y) && (!log || y >= bottom)) node("circle", { cx: across(x), cy: up(y), r: 5, fill: colour, stroke: INK, "stroke-width": 1.8 }, svg);
   }
+  for (const { x, y, label: mark, under } of dots) {
+    if (mark && Number.isFinite(y) && y >= bottom) node("text", { x: across(x) + (under ? 0 : 9), y: up(y) + (under ? 18 : -5), "text-anchor": under ? "middle" : "start", fill: INK, class: "mark" }, svg).textContent = mark;
+  }
+  if (yLabel) node("text", { x: pad.left + 6, y: pad.top + 10 }, svg).textContent = yLabel;
   const cursor = node("line", { y1: pad.top, y2: base, stroke: INK, opacity: 0.7, visibility: "hidden" }, svg);
   const tip = element("div", undefined, "tip");
   tip.hidden = true;

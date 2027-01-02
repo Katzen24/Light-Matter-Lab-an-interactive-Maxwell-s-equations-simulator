@@ -29,6 +29,67 @@ def stack_curves(view: View) -> dict[str, dict]:
     return {kind: engine.stack_curves(kind, *stack(view)) for kind in CURVE_KINDS.get(view.scene, ())}
 
 
+def sheet(*blocks: list) -> str:
+    page = io.StringIO()
+    writer = csv.writer(page, lineterminator="\n")
+    for index, block in enumerate(blocks):
+        if index:
+            writer.writerow([])
+        writer.writerows(block)
+    return page.getvalue()
+
+
+def reading_lines(entries: list[dict], *extra: str) -> list:
+    names = ("wavelength", "focus", "direction", *extra)
+    heads = {"wavelength": "wavelength_nm", "focus": "focus_um", "direction": "direction_deg", "paraxial": "formula_um"}
+    return [[heads.get(name, name) for name in names], *([entry[name] for name in names] for entry in entries)]
+
+
+def rays_csv(view: View) -> str:
+    pieces = [["shape", "material", "x_um", "y_um", "size_um", "form", "tilt_deg"], *view.pieces]
+    return sheet(reading_lines(view.rays()["readings"], "paraxial", "through"), pieces, [["view", view.link()]])
+
+
+def sweep_csv(view: View) -> str:
+    return sheet(reading_lines(view.rays()["sweep"]))
+
+
+CHIP_UNITS = {
+    "density": "current_density_a_cm2",
+    "current": "current_a",
+    "rate": "electrons_per_second",
+    "power": "power_w_cm2",
+    "equivalent": "equivalent_thickness_nm",
+    "crossing": "crossing_probability_at_fermi_level",
+    "wkb": "wkb_probability_at_fermi_level",
+    "sheet": "channel_electrons_cm2",
+    "waiting": "channel_electrons",
+    "silica": "same_capacitance_sio2_a_cm2",
+}
+FLIGHT = ("crossed", "expected", "single", "wkb", "total", "cells", "steps", "cell_nm", "step_fs")
+
+
+def chip_csv(view: View) -> str:
+    if view.scene == "electron":
+        meta, _ = view.electron()
+        lines = [[name, meta[name]] for name in FLIGHT]
+    else:
+        found = view.leakage()
+        lines = [[name, found[key]] for key, name in CHIP_UNITS.items()]
+    return sheet([["quantity", "value"], *lines], [["view", view.link()]])
+
+
+def chip_curves_csv(view: View) -> str:
+    if view.scene == "electron":
+        meta, _ = view.electron()
+        return sheet(
+            [["time_fs", "inside", "beyond"], *zip(meta["times"], meta["inside"], meta["beyond"], strict=True)]
+        )
+    found = view.leakage()
+    head = ["equivalent_thickness_nm", f"{view.values['insulator']}_a_cm2", "sio2_a_cm2"]
+    return sheet([head, *zip(found["x"], found["mine"], found["usual"], strict=True)])
+
+
 def results_csv(view: View, solution: engine.Solution) -> str:
     page = io.StringIO()
     writer = csv.writer(page, lineterminator="\n")

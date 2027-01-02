@@ -1,9 +1,12 @@
 mod media;
+mod number;
 mod pml;
 mod solver;
 mod source;
+mod tiles;
 
 pub use media::{stable_courant, Media, Medium};
+pub use number::Real;
 pub use solver::{Phasors, Run, Settled, Solver};
 pub use source::{Envelope, Source};
 

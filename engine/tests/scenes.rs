@@ -1,5 +1,6 @@
 use light_engine::error::EngineError;
 use light_engine::films::Polarisation;
+use light_engine::job::Job;
 use light_engine::materials::Material;
 use light_engine::modes::Slab;
 use light_engine::scenes::*;
@@ -18,7 +19,7 @@ fn value(rows: &[Row], key: &str, order: Option<i32>) -> Row {
 
 #[test]
 fn two_slits_send_light_where_the_formula_says() {
-    let shown = slits(&Slits { count: 2, width_nm: 300.0, spacing_nm: 2500.0 }, &light(16.0)).unwrap();
+    let shown = slits(&Slits { count: 2, width_nm: 300.0, spacing_nm: 2500.0 }, &light(16.0), &Job::default()).unwrap();
     assert!(value(&shown.rows, "bright", Some(0)).simulated.unwrap().abs() < 0.2);
     for order in 1..=2 {
         let row = value(&shown.rows, "bright", Some(order));
@@ -29,7 +30,7 @@ fn two_slits_send_light_where_the_formula_says() {
 #[test]
 fn a_grating_keeps_the_energy_and_the_angles() {
     let ridges = Ridges { material: find("silica"), period_nm: 1500.0, depth_nm: 600.0 };
-    let shown = grating(&ridges, &light(16.0)).unwrap();
+    let shown = grating(&ridges, &light(16.0), &Job::default()).unwrap();
     let through = value(&shown.rows, "through", None).simulated.unwrap();
     let reflected = value(&shown.rows, "reflected", None).simulated.unwrap();
     assert!((through + reflected - 1.0).abs() < 5e-3);
@@ -42,7 +43,7 @@ fn a_grating_keeps_the_energy_and_the_angles() {
 #[test]
 fn a_gentle_lens_focuses_between_the_edge_ray_and_the_simple_formula() {
     let glass = Glass { material: find("sf11"), radius_um: 9.0, height_um: 8.0 };
-    let shown = lens(&glass, &light(14.0)).unwrap();
+    let shown = lens(&glass, &light(14.0), &Job::default()).unwrap();
     let focus = value(&shown.rows, "focus", None);
     assert!(focus.simulated.unwrap() < focus.ideal.unwrap());
     assert!(focus.simulated.unwrap() > 0.6 * focus.ideal.unwrap(), "{focus:?}");
@@ -62,9 +63,9 @@ fn a_thin_lens_ray_agrees_with_the_paraxial_formula() {
 fn guides_that_do_not_exist_are_refused() {
     let nitride = Guide { core: find("nitride"), cladding: find("silica"), width_nm: 300.0, order: 0, gap_nm: None };
     let swapped = Guide { core: find("silica"), cladding: find("nitride"), ..nitride };
-    assert_eq!(guide(&swapped, &light(12.0)).unwrap_err(), EngineError::NoGuiding);
+    assert_eq!(guide(&swapped, &light(12.0), &Job::default()).unwrap_err(), EngineError::NoGuiding);
     let high = Guide { order: 6, ..nitride };
-    assert!(matches!(guide(&high, &light(12.0)).unwrap_err(), EngineError::NoMode { order: 6, .. }));
+    assert!(matches!(guide(&high, &light(12.0), &Job::default()).unwrap_err(), EngineError::NoMode { order: 6, .. }));
 }
 
 #[test]
@@ -89,17 +90,20 @@ fn modes_solve_their_own_equation_and_supermodes_surround_them() {
 fn impossible_requests_get_a_reason() {
     let far = Light { wavelength_nm: 1500.0, ..light(12.0) };
     let water = StackPlan { incident: find("air"), films: vec![], exit: find("water") };
-    assert!(matches!(layers(&water, &far, 0.0).unwrap_err(), EngineError::NoData { material: "Water", .. }));
+    assert!(matches!(
+        layers(&water, &far, 0.0, &Job::default()).unwrap_err(),
+        EngineError::NoData { material: "Water", .. }
+    ));
     let metal = StackPlan { incident: find("gold"), films: vec![], exit: find("air") };
-    assert_eq!(layers(&metal, &light(12.0), 0.0).unwrap_err(), EngineError::AbsorbingSource("Gold"));
+    assert_eq!(layers(&metal, &light(12.0), 0.0, &Job::default()).unwrap_err(), EngineError::AbsorbingSource("Gold"));
     let steep = StackPlan { incident: find("air"), films: vec![], exit: find("bk7") };
-    assert!(matches!(layers(&steep, &light(12.0), 80.0).unwrap_err(), EngineError::OutOfRange { .. }));
+    assert!(matches!(layers(&steep, &light(12.0), 80.0, &Job::default()).unwrap_err(), EngineError::OutOfRange { .. }));
 }
 
 #[test]
 fn pictures_and_movies_have_the_size_they_announce() {
     let plan = StackPlan { incident: find("air"), films: vec![(find("mgf2"), 115.0)], exit: find("bk7") };
-    let shown = layers(&plan, &light(12.0), 30.0).unwrap();
+    let shown = layers(&plan, &light(12.0), 30.0, &Job::default()).unwrap();
     let picture = &shown.picture;
     assert_eq!(picture.re.len(), picture.width * picture.height);
     assert_eq!(picture.material.len(), picture.im.len());

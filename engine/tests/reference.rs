@@ -1,3 +1,4 @@
+use light_engine::barrier::Barrier;
 use light_engine::bessel::{bessel_j, bessel_jy};
 use light_engine::cylinder::Cylinder;
 use light_engine::films::Polarisation;
@@ -9,6 +10,17 @@ struct Values {
     bessel: Vec<Bessel>,
     second_kind: Vec<SecondKind>,
     cylinder: Vec<Rod>,
+    barrier: Vec<Slope>,
+}
+
+#[derive(Deserialize)]
+struct Slope {
+    height: f64,
+    mass: f64,
+    thickness: f64,
+    voltage: f64,
+    energy: f64,
+    crossing: f64,
 }
 
 #[derive(Deserialize)]
@@ -60,5 +72,14 @@ fn cylinder_efficiencies_match_40_digit_arithmetic() {
         let scale = case.scattering;
         assert!((rod.scattering_efficiency() - case.scattering).abs() < 1e-10 * scale);
         assert!((rod.absorption_efficiency() - case.absorption).abs() < 1e-10 * scale);
+    }
+}
+
+#[test]
+fn slanted_barriers_match_airy_functions() {
+    for case in values().barrier {
+        let Slope { height, mass, thickness, voltage, energy, crossing } = case;
+        let found = Barrier { height, mass, thickness, voltage }.crossing(energy).0;
+        assert!((found / crossing - 1.0).abs() < 2e-3, "{found:e} {crossing:e}");
     }
 }

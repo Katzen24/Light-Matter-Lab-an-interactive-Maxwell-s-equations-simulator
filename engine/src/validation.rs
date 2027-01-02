@@ -1,7 +1,9 @@
+use std::convert::Infallible;
 use std::f64::consts::{FRAC_1_SQRT_2, PI, TAU};
 
 use num_complex::Complex64;
 
+use crate::barrier::{rectangular, Barrier, INSULATORS, MEASURED};
 use crate::beam::Beam;
 use crate::bessel::bessel_jy;
 use crate::error::EngineError;
@@ -11,7 +13,10 @@ use crate::fdtd::{
 };
 use crate::films::{decay_constant, quarter_wave, Polarisation, Stack};
 use crate::geometry::{Axis, Geometry};
+use crate::job::Job;
 use crate::materials::Material;
+use crate::optics::{fresnel, Bench, Kind, Lamp, Piece};
+use crate::packet::Electron;
 use crate::scenes::{cylinder, exact_shares, guide, pulse, stack_plan, stack_shares};
 use crate::scenes::{Flash, Guide, Light, Rod, StackPlan};
 
@@ -65,9 +70,11 @@ pub fn flat_wave(stack: &Stack, wavelength: f64, dx: f64, polarisation: Polarisa
     let source = Source::beam(&grid, 24, &beam, stack.incident, polarisation, envelope);
     let sign = if polarisation == Polarisation::S { 1.0 } else { -1.0 };
     let power = source.power(dx, 0..4, sign);
-    let mut solver = Solver::new(&Setup { grid, geometry: &geometry, media: &media }, polarisation, Some(source));
+    let mut solver =
+        Solver::<f64>::new(&Setup { grid, geometry: &geometry, media: &media }, polarisation, Some(source));
     let period = steps_per_period(wavelength, dx, SAFE_COURANT);
-    let (phasors, _) = solver.settle(&Run { period, least: 20, most: 600, tolerance: 1e-8 }, |_| {});
+    let run = Run { period, least: 20, most: 600, tolerance: 1e-8 };
+    let Ok((phasors, _)) = solver.settle(&run, period, |_, _| Ok::<(), Infallible>(()));
     let reflectance = -phasors.power_right(20, 0..4) / power;
     let transmittance = phasors.power_right(grid.nx - 22, 0..4) / power;
     FlatWave { reflectance, transmittance, phasors }
@@ -88,19 +95,15 @@ pub fn measured_growth(ratio: f64) -> f64 {
     };
     let geometry = Geometry::Shapes { background: 0, shapes: Vec::new() };
     let media = [Medium { background: 1.0, poles: Vec::new(), conductor: false }];
-    let mut solver = Solver::new(&Setup { grid, geometry: &geometry, media: &media }, Polarisation::S, None);
+    let mut solver = Solver::<f64>::new(&Setup { grid, geometry: &geometry, media: &media }, Polarisation::S, None);
     for j in 0..grid.ny {
         for i in 1..grid.nx - 1 {
             solver.out[j * grid.nx + i] = if (i + j) % 2 == 0 { 1.0 } else { -1.0 };
         }
     }
-    for _ in 0..400 {
-        solver.advance();
-    }
+    solver.advance(400);
     let before = solver.energy();
-    for _ in 0..400 {
-        solver.advance();
-    }
+    solver.advance(400);
     (solver.energy() / before).powf(1.0 / 800.0)
 }
 
@@ -201,7 +204,7 @@ fn grid_checks() -> Result<Vec<Check>, EngineError> {
     let mut slanted: f64 = 0.0;
     for polarisation in BOTH {
         let light = Light { wavelength_nm: 600.0, polarisation, points: 14.0 };
-        let (plan, _) = stack_plan(&empty, &light, 45.0)?;
+        let (plan, _) = stack_plan(&empty, &light, 45.0, None)?;
         let (phasors, _, _) = plan.solve();
         slanted = slanted.max(stack_shares(&plan, &phasors, 0.0).0.abs());
     }
@@ -223,7 +226,7 @@ pub fn fresnel_error(dx: f64, polarisation: Polarisation) -> f64 {
 }
 
 fn beam_error(plan: &StackPlan, angle: f64, light: &Light) -> Result<(f64, f64), EngineError> {
-    let (job, (stack, beam)) = stack_plan(plan, light, angle)?;
+    let (job, (stack, beam)) = stack_plan(plan, light, angle, None)?;
     let (phasors, _, _) = job.solve();
     let seen = stack_shares(&job, &phasors, stack.thickness());
     let exact = exact_shares(&job, &stack, &beam);
@@ -259,7 +262,7 @@ fn tunnelling_checks() -> Result<Vec<Check>, EngineError> {
         let light = Light { wavelength_nm: 633.0, polarisation, points: 14.0 };
         let shine = |gap: f64| -> Result<(f64, f64), EngineError> {
             let plan = StackPlan { incident: glass, films: vec![(air, gap)], exit: glass };
-            let (job, (stack, beam)) = stack_plan(&plan, &light, 50.0)?;
+            let (job, (stack, beam)) = stack_plan(&plan, &light, 50.0, None)?;
             let (phasors, _, _) = job.solve();
             Ok((stack_shares(&job, &phasors, stack.thickness()).1, exact_shares(&job, &stack, &beam).1))
         };
@@ -344,15 +347,18 @@ fn body_checks() -> Result<Vec<Check>, EngineError> {
         let mut note =
             |place: usize, value: f64| errors[place] = if value.is_nan() { value } else { errors[place].max(value) };
         let single = Guide { core, cladding, width_nm: 400.0, order: 0, gap_nm: None };
-        note(0, row(&guide(&single, &light)?.rows, "mode_index"));
+        note(0, row(&guide(&single, &light, &Job::default())?.rows, "mode_index"));
         let pair = Guide { width_nm: 260.0, gap_nm: Some(120.0), ..single };
-        note(1, row(&guide(&pair, &light)?.rows, "hop"));
-        note(2, row(&cylinder(&Rod { material: cladding, radius_nm: 500.0 }, &light)?.rows, "picture"));
+        note(1, row(&guide(&pair, &light, &Job::default())?.rows, "hop"));
+        note(
+            2,
+            row(&cylinder(&Rod { material: cladding, radius_nm: 500.0 }, &light, &Job::default())?.rows, "picture"),
+        );
         let flash = Flash { material: Material::find("sf11")?, length_um: 3.0, duration_fs: 6.0 };
-        note(4, row(&pulse(&flash, &light)?.rows, "delay"));
+        note(4, row(&pulse(&flash, &light, &Job::default())?.rows, "delay"));
     }
     let light = Light { wavelength_nm: 633.0, polarisation: Polarisation::S, points: 18.0 };
-    let gold = cylinder(&Rod { material: Material::find("gold")?, radius_nm: 150.0 }, &light)?;
+    let gold = cylinder(&Rod { material: Material::find("gold")?, radius_nm: 150.0 }, &light, &Job::default())?;
     errors[3] = row(&gold.rows, "picture");
     errors[5] = row(&gold.rows, "absorbed");
     Ok(vec![
@@ -380,6 +386,73 @@ fn body_checks() -> Result<Vec<Check>, EngineError> {
     ])
 }
 
+fn piece(kind: Kind, material: &str, x: f64, form: f64) -> Result<Piece, EngineError> {
+    Ok(Piece { kind, material: Material::find(material)?, x, y: 0.0, height: 9.0, form, tilt: 0.0 })
+}
+
+fn ray_checks() -> Result<Vec<Check>, EngineError> {
+    let on = |pieces: Vec<Piece>, width: f64| Bench { pieces, lamp: Lamp::Parallel, width, angle: 0.0 };
+    let (nm, way) = (550.0, Polarisation::S);
+    let row = on(vec![piece(Kind::Convex, "bk7", 5.0, 14.0)?, piece(Kind::Concave, "sf11", 12.0, 30.0)?], 1.0);
+    let seen = row.read(&row.trace(nm, way, 21, false)?).focus.unwrap_or(f64::NAN);
+    let lenses = (seen / row.paraxial(nm)?.unwrap_or(f64::NAN) - 1.0).abs();
+    let prism = on(vec![piece(Kind::Prism, "sf11", 15.0, 40.0)?], 4.0);
+    let index = prism.pieces[0].material.index(nm * 1e-3)?.re;
+    let half = 20f64.to_radians();
+    let turn = 2.0 * half - (half.sin() / index).asin();
+    let expected = (half - (index * turn.sin()).asin()).to_degrees();
+    let bent = prism.read(&prism.trace(nm, way, 11, false)?).direction.unwrap_or(f64::NAN);
+    let plate = on(vec![piece(Kind::Plate, "sf11", 15.0, 3.0)?], 2.0);
+    let single =
+        fresnel(1.0, plate.pieces[0].material.index(nm * 1e-3)?.re, 1.0, way).map_or(f64::NAN, |found| found.0);
+    let through = plate.read(&plate.trace(nm, way, 11, true)?).through;
+    let echoes = (through - (1.0 - single) / (1.0 + single)).abs();
+    let group = "Rays";
+    Ok(vec![
+        Check { group, name: "Thin beam through two lenses against the lens formulas", error: lenses, limit: 5e-3 },
+        Check { group, name: "Turn of a prism against Snell, degrees", error: (bent - expected).abs(), limit: 1e-6 },
+        Check { group, name: "Light through a plate against the sum of its echoes", error: echoes, limit: 5e-3 },
+    ])
+}
+
+fn electron_checks() -> Result<Vec<Check>, EngineError> {
+    let silica = &INSULATORS[0];
+    let (mut closed, mut kept, mut moving): (f64, f64, f64) = (0.0, 0.0, 0.0);
+    for thickness in [0.4, 1.2, 3.0, 6.0] {
+        for energy in [0.05, 0.8, 2.9] {
+            let flat = Barrier::new(silica, thickness, 0.0)?;
+            let exact = rectangular(silica.barrier, silica.mass, thickness, energy);
+            closed = closed.max((flat.crossing(energy).0 / exact - 1.0).abs());
+            let (crosses, bounces) = Barrier::new(silica, thickness, 1.2)?.crossing(energy);
+            kept = kept.max((crosses + bounces - 1.0).abs());
+        }
+    }
+    for (thickness, voltage, energy) in [(0.6, 0.0, 1.0), (1.2, 1.0, 0.3), (2.0, 0.5, 0.5)] {
+        let flight = Electron { energy, width: 3.0 }.fly(&Barrier::new(silica, thickness, voltage)?)?;
+        moving = moving.max((flight.crossed / flight.expected - 1.0).abs());
+    }
+    let leak = |thickness: f64| Ok::<_, EngineError>(Barrier::new(silica, thickness, 1.5)?.current());
+    let decade = 0.5 / (leak(1.3)? / leak(1.8)?).log10();
+    let mut far: f64 = 0.0;
+    for point in MEASURED {
+        let found = Barrier::new(silica, point.thickness, point.voltage)?.current();
+        far = far.max((found / point.current).log10().abs());
+    }
+    let group = "Electrons";
+    Ok(vec![
+        Check { group, name: "Flat barrier against the closed formula, relative", error: closed, limit: 1e-8 },
+        Check { group, name: "Electrons that cross plus electrons that bounce is 1", error: kept, limit: 1e-9 },
+        Check { group, name: "Moving electron against the exact crossing, relative", error: moving, limit: 2e-2 },
+        Check {
+            group,
+            name: "Thickness that divides the leakage by ten, distance to the published 0.2 nm",
+            error: (decade - 0.2).abs(),
+            limit: 2e-2,
+        },
+        Check { group, name: "Leakage against two published measurements, powers of ten", error: far, limit: 5e-1 },
+    ])
+}
+
 pub fn run() -> Result<Vec<Check>, EngineError> {
     let mut checks = exact_checks()?;
     checks.extend(grid_checks()?);
@@ -387,5 +460,7 @@ pub fn run() -> Result<Vec<Check>, EngineError> {
     checks.extend(tunnelling_checks()?);
     checks.extend(film_checks()?);
     checks.extend(body_checks()?);
+    checks.extend(ray_checks()?);
+    checks.extend(electron_checks()?);
     Ok(checks)
 }

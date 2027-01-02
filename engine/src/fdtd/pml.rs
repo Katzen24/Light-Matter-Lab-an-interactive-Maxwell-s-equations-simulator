@@ -1,13 +1,25 @@
-use super::Grid;
+use super::{Grid, Real};
 
 const ORDER: i32 = 3;
 
-pub struct Absorber {
-    pub whole: Vec<(f64, f64)>,
-    pub half: Vec<(f64, f64)>,
+pub struct Factors<T> {
+    pub keep: Vec<T>,
+    pub feed: Vec<T>,
 }
 
-impl Absorber {
+impl<T: Real> Factors<T> {
+    fn new(pairs: impl Iterator<Item = (f64, f64)>) -> Self {
+        let (keep, feed) = pairs.map(|(keep, feed)| (T::of(keep), T::of(feed))).unzip();
+        Self { keep, feed }
+    }
+}
+
+pub struct Absorber<T> {
+    pub whole: Factors<T>,
+    pub half: Factors<T>,
+}
+
+impl<T: Real> Absorber<T> {
     pub fn new(cells: usize, thickness: usize, grid: &Grid) -> Self {
         let strongest = 0.8 * f64::from(ORDER + 1) / (grid.dx * grid.background);
         let shift = 0.02 / grid.dx;
@@ -25,8 +37,8 @@ impl Absorber {
             (b, sigma / (sigma + alpha) * (b - 1.0))
         };
         Self {
-            whole: (0..cells).map(|i| pair(i as f64)).collect(),
-            half: (0..cells).map(|i| pair(i as f64 + 0.5)).collect(),
+            whole: Factors::new((0..cells).map(|i| pair(i as f64))),
+            half: Factors::new((0..cells).map(|i| pair(i as f64 + 0.5))),
         }
     }
 }

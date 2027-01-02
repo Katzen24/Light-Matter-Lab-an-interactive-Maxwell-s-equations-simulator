@@ -16,10 +16,12 @@ from web import params, tables, views
 from web.config import Settings, load_settings
 from web.examples import example_list
 from web.network import shareable_hosts
+from web.report import build_report
 from web.solutions import Outdated, Solutions
 from web.translations import translations
 
 Payload = tuple[dict, bytes]
+MOST_BYTES = 12 * 1024 * 1024
 
 
 @lru_cache(maxsize=1)
@@ -46,11 +48,15 @@ def create_app(settings: Settings | None = None) -> Flask:
     settings = settings or load_settings()
     instance = secrets.token_hex(8)
     app.json.sort_keys = False
+    app.config["MAX_CONTENT_LENGTH"] = MOST_BYTES
+
+    def visitor() -> tuple[str, int]:
+        ticket = params.number(request.args.get("ticket", "0"), "ticket", 0, 2**53, whole=True)
+        return request.args.get("page", "")[:64], int(ticket)
 
     def solved() -> tuple[views.View, engine.Solution]:
         view = views.parse_view(request.args)
-        ticket = params.number(request.args.get("ticket", "0"), "ticket", 0, 2**53, whole=True)
-        return view, solutions.get(view, request.args.get("page", "")[:64], int(ticket))
+        return view, solutions.get(view, *visitor())
 
     @app.errorhandler(ValueError)
     def bad_request(error: ValueError) -> tuple[Response, int]:
@@ -75,6 +81,14 @@ def create_app(settings: Settings | None = None) -> Flask:
             "palettes": views.PALETTES,
             "materials": views.materials(),
             "mostFilms": engine.MOST_FILMS,
+            "mostPieces": engine.MOST_PIECES,
+            "bench": {"length": engine.BENCH_LENGTH, "half": engine.BENCH_HALF},
+            "pieceRanges": views.PIECE_RANGES,
+            "whole": views.whole_numbers(),
+            "insulators": engine.insulators(),
+            "chips": engine.chips(),
+            "measured": engine.measured(),
+            "silicon": {"fermi": engine.FERMI, "mass": engine.ELECTRODE_MASS, "density": engine.DENSITY_MASS},
             "examples": example_list(),
             "publicUrl": settings.public_url,
             "instance": instance,
@@ -115,9 +129,43 @@ def create_app(settings: Settings | None = None) -> Flask:
         view = views.parse_view(request.args)
         return jsonify(facts=engine.stack_facts(*tables.stack(view)), curves=tables.stack_curves(view))
 
+    @app.get("/api/rays")
+    def rays() -> Response:
+        return jsonify(views.parse_view(request.args).rays())
+
+    @app.get("/api/leakage")
+    def leakage() -> Response:
+        return jsonify(views.parse_view(request.args).leakage())
+
+    @app.get("/api/electron")
+    def electron() -> Response:
+        return binary(views.parse_view(request.args).electron())
+
+    @app.post("/api/report.pdf")
+    def report() -> Response:
+        order = request.get_json(silent=True)
+        if not isinstance(order, dict):
+            raise params.BadParameter("the report needs a JSON body")
+        headers = {"Content-Disposition": 'attachment; filename="light-matter-lab.pdf"'}
+        return Response(build_report(order), mimetype="application/pdf", headers=headers)
+
     @app.get("/api/field")
     def field() -> Response:
         return binary(solved()[1].field())
+
+    @app.get("/api/sketch")
+    def sketch() -> Response:
+        view = views.parse_view(request.args)
+        return binary(view.solve(view.task(sketch=True)).field())
+
+    @app.get("/api/progress")
+    def progress() -> Response:
+        return jsonify(solutions.progress(visitor()[0]))
+
+    @app.post("/api/stop")
+    def stop() -> Response:
+        solutions.stop(*visitor())
+        return jsonify(status="ok")
 
     @app.get("/api/movie")
     def movie() -> Response:
@@ -130,11 +178,21 @@ def create_app(settings: Settings | None = None) -> Flask:
 
     @app.get("/api/results.csv")
     def results_file() -> Response:
+        view = views.parse_view(request.args)
+        if view.mode == "chip":
+            return attachment(tables.chip_csv(view), f"{view.scene}-results.csv")
+        if view.mode == "bench" and view.values["view"] == "rays":
+            return attachment(tables.rays_csv(view), "rays-results.csv")
         view, solution = solved()
         return attachment(tables.results_csv(view, solution), f"{view.scene}-results.csv")
 
     @app.get("/api/curves.csv")
     def curves_file() -> Response:
+        view = views.parse_view(request.args)
+        if view.mode == "chip":
+            return attachment(tables.chip_curves_csv(view), f"{view.scene}-curves.csv")
+        if view.mode == "bench":
+            return attachment(tables.sweep_csv(view), "bench-curves.csv")
         view, solution = solved()
         return attachment(tables.curves_csv(view, solution), f"{view.scene}-curves.csv")
 

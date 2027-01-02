@@ -12,9 +12,7 @@ function chosenLanguage() {
   } catch {
     saved = null;
   }
-  if (LANGUAGES.includes(saved)) return saved;
-  const wanted = navigator.languages.map((name) => name.slice(0, 2)).find((name) => LANGUAGES.includes(name));
-  return wanted ?? "en";
+  return LANGUAGES.includes(saved) ? saved : "en";
 }
 
 export const language = chosenLanguage();

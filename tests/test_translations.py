@@ -15,11 +15,13 @@ from web.views import materials
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "web" / "static" / "js"
 LITERAL = r'"(?:[^"\\]|\\.)*"'
-SAME_IN_SPANISH = {"English", "Español", "PNG"}
+SAME_IN_SPANISH = {"EN", "ES", "English", "Español", "PNG"}
 REFUSED = [
     "mode=waves&scene=guide&core=silica&cladding=nitride",
     "mode=waves&scene=guide&order=9",
     "mode=waves&scene=lens&glass=diamond&wavelength=1000",
+    "mode=bench&pieces=convex:bk7:0.5:0:12:20:0",
+    "mode=bench&pieces=" + ";".join(["plate:bk7:5:0:8:1:0"] * 9),
 ]
 
 
@@ -66,7 +68,8 @@ def data_phrases() -> set[str]:
     examples = {text for example in example_list() for text in (example["title"], example["note"])}
     named = {text for material in materials() for text in (material["name"], material["source"])}
     checks = {text for check in engine.validate() for text in (check["group"], check["name"])}
-    return examples | named | checks
+    walls = {insulator["name"] for insulator in engine.insulators()}
+    return examples | named | checks | walls
 
 
 @pytest.mark.parametrize("source", [script_phrases, page_phrases, data_phrases])

@@ -1,7 +1,7 @@
 use num_complex::Complex64;
 use rayon::prelude::*;
 
-use super::Grid;
+use super::{Grid, Real};
 use crate::error::EngineError;
 use crate::films::Polarisation;
 use crate::geometry::{Blend, Geometry};
@@ -69,50 +69,96 @@ pub fn stable_courant(media: &[Medium], dx: f64, wanted: f64) -> f64 {
     courant
 }
 
-pub struct PoleCells {
-    pub damping: f64,
-    pub push: f64,
-    pub pull: f64,
-    pub cells: Vec<u32>,
-    pub strength: Vec<f64>,
-    pub current: Vec<f64>,
-    pub charge: Vec<f64>,
+pub struct PoleCells<T> {
+    damping: T,
+    push: T,
+    pull: T,
+    first: usize,
+    strength: Vec<T>,
+    current: Vec<T>,
+    charge: Vec<T>,
 }
 
-impl PoleCells {
-    fn drive(&mut self, field: &[f64], dt: f64) {
+impl<T: Real> PoleCells<T> {
+    fn new(pole: &Pole, cells: &[(usize, f64)], dt: f64) -> Self {
+        let brake = 0.5 * pole.gamma * dt;
+        let first = cells[0].0;
+        let count = cells[cells.len() - 1].0 + 1 - first;
+        let mut strength = vec![T::default(); count];
+        for (cell, share) in cells {
+            strength[cell - first] = T::of(share * pole.strength);
+        }
+        Self {
+            damping: T::of((1.0 - brake) / (1.0 + brake)),
+            push: T::of(dt / (1.0 + brake)),
+            pull: T::of(pole.omega * pole.omega),
+            first,
+            strength,
+            current: vec![T::default(); count],
+            charge: vec![T::default(); count],
+        }
+    }
+
+    #[inline(always)]
+    fn drive(&mut self, field: &[T], dt: T) {
         let (damping, push, pull) = (self.damping, self.push, self.pull);
-        let states = self.current.iter_mut().zip(&mut self.charge);
-        for ((cell, strength), (current, charge)) in self.cells.iter().zip(&self.strength).zip(states) {
-            *current = damping * *current + push * (strength * field[*cell as usize] - pull * *charge);
-            *charge += dt * *current;
+        let count = self.strength.len();
+        let field = &field[self.first..self.first + count];
+        let (current, charge) = (&mut self.current[..count], &mut self.charge[..count]);
+        for i in 0..count {
+            current[i] = (damping * current[i] + push * (self.strength[i] * field[i] - pull * charge[i])).flushed();
+            charge[i] += dt * current[i];
         }
     }
 
-    fn act(&self, field: &mut [f64], coefficient: &[f64]) {
-        for (cell, current) in self.cells.iter().zip(&self.current) {
-            let at = *cell as usize;
-            field[at] -= coefficient[at] * current;
+    #[inline(always)]
+    fn act(&self, field: &mut [T], coefficient: &[T]) {
+        let count = self.current.len();
+        let field = &mut field[self.first..self.first + count];
+        let coefficient = &coefficient[self.first..self.first + count];
+        for i in 0..count {
+            field[i] -= coefficient[i] * self.current[i];
         }
     }
 }
 
-pub struct Row {
-    pub coefficient: Vec<f64>,
-    pub poles: Vec<PoleCells>,
-}
-
-impl Row {
-    pub fn respond(&mut self, field: &mut [f64], dt: f64) {
-        self.poles.iter_mut().for_each(|pole| pole.drive(field, dt));
-        self.poles.iter().for_each(|pole| pole.act(field, &self.coefficient));
+#[inline(always)]
+pub fn respond<T: Real>(poles: &mut [PoleCells<T>], field: &mut [T], coefficient: &[T], dt: T) {
+    for pole in poles.iter_mut() {
+        pole.drive(field, dt);
+    }
+    for pole in poles.iter() {
+        pole.act(field, coefficient);
     }
 }
 
-pub struct Media {
-    pub out: Vec<Row>,
-    pub along_x: Vec<Row>,
-    pub along_y: Vec<Row>,
+pub struct Coefficients<T> {
+    values: Vec<T>,
+    width: usize,
+    uniform: bool,
+}
+
+impl<T: Real> Coefficients<T> {
+    fn uniform(value: f64, width: usize) -> Self {
+        Self { values: vec![T::of(value); width], width, uniform: true }
+    }
+
+    #[inline(always)]
+    pub fn row(&self, j: usize) -> &[T] {
+        let start = if self.uniform { 0 } else { j * self.width };
+        &self.values[start..start + self.width]
+    }
+}
+
+pub struct Side<T> {
+    pub coefficients: Coefficients<T>,
+    pub poles: Vec<Vec<PoleCells<T>>>,
+}
+
+pub struct Media<T> {
+    pub out: Side<T>,
+    pub along_x: Side<T>,
+    pub along_y: Side<T>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -122,11 +168,12 @@ enum Direction {
     Y,
 }
 
-impl Media {
+impl<T: Real> Media<T> {
     pub fn new(grid: &Grid, geometry: &Geometry, media: &[Medium], polarisation: Polarisation) -> Self {
-        let electric = |direction| rows(grid, geometry, media, direction);
-        let magnetic = || -> Vec<Row> {
-            (0..grid.ny).map(|_| Row { coefficient: vec![grid.dt; grid.nx], poles: Vec::new() }).collect()
+        let electric = |direction| side(grid, geometry, media, direction);
+        let magnetic = || Side {
+            coefficients: Coefficients::uniform(grid.dt, grid.nx),
+            poles: (0..grid.ny).map(|_| Vec::new()).collect(),
         };
         match polarisation {
             Polarisation::S => Self { out: electric(Direction::Out), along_x: magnetic(), along_y: magnetic() },
@@ -156,18 +203,19 @@ fn mix(blend: &Blend, media: &[Medium], direction: Direction) -> (f64, Vec<(usiz
     (1.0 / (facing * inverse + (1.0 - facing) / mean), Vec::new())
 }
 
-fn rows(grid: &Grid, geometry: &Geometry, media: &[Medium], direction: Direction) -> Vec<Row> {
+fn side<T: Real>(grid: &Grid, geometry: &Geometry, media: &[Medium], direction: Direction) -> Side<T> {
     let (shift_x, shift_y) = match direction {
         Direction::Out => (0.0, 0.0),
         Direction::X => (0.0, 0.5),
         Direction::Y => (0.5, 0.0),
     };
     let dt = grid.dt;
-    (0..grid.ny)
-        .into_par_iter()
-        .map(|j| {
-            let mut coefficient = vec![0.0; grid.nx];
-            let mut shares: Vec<Vec<(u32, f64)>> = vec![Vec::new(); media.len()];
+    let mut values = vec![T::default(); grid.nx * grid.ny];
+    let poles = values
+        .par_chunks_mut(grid.nx)
+        .enumerate()
+        .map(|(j, coefficient)| {
+            let mut shares: Vec<Vec<(usize, f64)>> = vec![Vec::new(); media.len()];
             let y = grid.y0 + (j as f64 + shift_y) * grid.dx;
             for (i, slot) in coefficient.iter_mut().enumerate() {
                 let x = grid.x0 + (i as f64 + shift_x) * grid.dx;
@@ -177,32 +225,16 @@ fn rows(grid: &Grid, geometry: &Geometry, media: &[Medium], direction: Direction
                     continue;
                 }
                 let (background, parts) = mix(&blend, media, direction);
-                *slot = dt / background;
+                *slot = T::of(dt / background);
                 for (material, share) in parts {
                     if !media[material].poles.is_empty() {
-                        shares[material].push((i as u32, share));
+                        shares[material].push((i, share));
                     }
                 }
             }
-            let mut poles = Vec::new();
-            for (medium, cells) in media.iter().zip(&shares) {
-                if cells.is_empty() {
-                    continue;
-                }
-                for pole in &medium.poles {
-                    let brake = 0.5 * pole.gamma * dt;
-                    poles.push(PoleCells {
-                        damping: (1.0 - brake) / (1.0 + brake),
-                        push: dt / (1.0 + brake),
-                        pull: pole.omega * pole.omega,
-                        cells: cells.iter().map(|cell| cell.0).collect(),
-                        strength: cells.iter().map(|cell| cell.1 * pole.strength).collect(),
-                        current: vec![0.0; cells.len()],
-                        charge: vec![0.0; cells.len()],
-                    });
-                }
-            }
-            Row { coefficient, poles }
+            let filled = media.iter().zip(&shares).filter(|(_, cells)| !cells.is_empty());
+            filled.flat_map(|(medium, cells)| medium.poles.iter().map(|pole| PoleCells::new(pole, cells, dt))).collect()
         })
-        .collect()
+        .collect();
+    Side { coefficients: Coefficients { values, width: grid.nx, uniform: false }, poles }
 }

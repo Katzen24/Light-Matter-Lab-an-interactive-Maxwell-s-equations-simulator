@@ -29,6 +29,19 @@ export const LESSONS = [
     ],
   },
   {
+    title: "More than one lens",
+    link: "mode=bench",
+    text: [
+      "A convex lens gathers the light and a concave one spreads it. Put one after another and each works on what the one before left.",
+      "Glass bends blue more than red. A lens hides it, a prism shows it. Drag any piece and see where the light goes.",
+    ],
+    tries: [
+      ["A beam made wider", "mode=bench&light=single&angle=0&beam=3&pieces=concave:sf11:6:0:6:8:0;convex:bk7:20:0:15:16.6:0"],
+      ["Blue and red do not focus together", "mode=bench&angle=0&beam=11&pieces=convex:sf11:8:0:14:20:0"],
+      ["The same bench with waves", "mode=bench&view=waves"],
+    ],
+  },
+  {
     title: "Total reflection",
     link: "mode=layers&incident=bk7&exit=air&angle=50",
     text: [
@@ -52,6 +65,20 @@ export const LESSONS = [
       ["A wide gap, 700 nm", "mode=tunnel&gap=700"],
       ["Both side by side", "mode=tunnel&gap=50&b.mode=tunnel&b.gap=400"],
       ["From one light guide to another", "mode=tunnel&scene=guides"],
+    ],
+  },
+  {
+    title: "The leak inside a chip",
+    link: "mode=chip",
+    text: [
+      "An electron is a wave too, so the same thing happens to it. In a transistor the wall is a layer of oxide a few atoms thick, and part of the wave comes out on the other side.",
+      "One crossing is rare, but millions of electrons try all the time. Every 0.2 nm less makes the leak ten times larger, and that is why chips changed the material in 2007.",
+    ],
+    tries: [
+      ["The leak of a whole transistor", "mode=chip&scene=leakage"],
+      ["Hardly any oxide, 0.6 nm", "mode=chip&thickness=0.6"],
+      ["The answer of 2007: hafnium", "mode=chip&scene=leakage&insulator=hfo2&thickness=5.13&voltage=1.1&gate=35"],
+      ["Chips of 1999 and 2003, side by side", "mode=chip&scene=leakage&thickness=2&voltage=1.6&gate=130&b.mode=chip&b.scene=leakage&b.voltage=1.2"],
     ],
   },
   {

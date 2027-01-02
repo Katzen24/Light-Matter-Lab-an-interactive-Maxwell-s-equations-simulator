@@ -1,3 +1,5 @@
+use crate::optics::Piece;
+
 const SAMPLES: usize = 10;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -11,6 +13,7 @@ pub enum Shape {
     Box { x: (f64, f64), y: (f64, f64) },
     Disc { x: f64, y: f64, radius: f64 },
     Lens { x: f64, y: f64, radius: f64, thickness: f64, height: f64 },
+    Piece(Piece),
 }
 
 impl Shape {
@@ -18,6 +21,7 @@ impl Shape {
         match *self {
             Shape::Box { x, y } => px >= x.0 && px < x.1 && py >= y.0 && py < y.1,
             Shape::Disc { x, y, radius } => (px - x).hypot(py - y) <= radius,
+            Shape::Piece(piece) => piece.contains(px, py),
             Shape::Lens { x, y, radius, thickness, height } => {
                 let offset = radius - 0.5 * thickness;
                 (py - y).abs() <= 0.5 * height

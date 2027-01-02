@@ -14,6 +14,7 @@ python = ["dep:pyo3"]
 
 [dependencies]
 num-complex = "0.4"
+pulp = "0.22.3"
 pyo3 = { version = "0.30.1", optional = true, features = ["abi3-py311", "extension-module"] }
 rayon = "1.12"
 thiserror = "2"

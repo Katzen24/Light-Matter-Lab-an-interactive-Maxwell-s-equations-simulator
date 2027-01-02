@@ -18,11 +18,13 @@
 <label class="check"><input type="checkbox" data-bind="{{ bind }}"> {{ label }}</label>
 {%- endmacro %}
 {% macro light(group) -%}
-<h2>Light</h2>
 {{ slider("Wavelength, nm", group ~ ".wavelength", 1000) }}
 <p class="hint colour-name" data-group="{{ group }}"></p>
 {{ choice("Field", group ~ ".polarisation", [("s", "s: electric field out of the picture"), ("p", "p: electric field in the picture")]) }}
 {{ choice("Grid", group ~ ".quality", [("fast", "Fast"), ("normal", "Normal"), ("fine", "Fine, slower")]) }}
+{%- endmacro %}
+{% macro fold(title, open=True) -%}
+<details class="fold"{% if open %} open{% endif %}><summary>{{ title }}</summary><div class="fold-body">{{ caller() }}</div></details>
 {%- endmacro %}
 <!doctype html>
 <html lang="en" translate="no">
@@ -36,43 +38,97 @@
 <link rel="stylesheet" href="{{ url_for('static', filename='vendor/katex/katex.min.css') }}">
 <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
 </head>
-<body data-mode="waves" data-tab="controls" data-compare="false" data-learning="false" data-busy="true">
+<body data-mode="bench" data-page="simulation" data-menu="open" data-compare="false" data-learning="false" data-busy="false">
 <header class="bar">
+  <button type="button" id="menu" class="menu-button" aria-expanded="true" aria-controls="drawer"><svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><path d="M3 5h14M3 10h14M3 15h14" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg><span>Menu</span></button>
   <h1>Light Matter Lab</h1>
   <nav class="modes" aria-label="Simulation">
+    <button type="button" data-mode="bench">Lenses</button>
+    <button type="button" data-mode="chip">Chip leakage</button>
     <button type="button" data-mode="waves">Waves</button>
-    <button type="button" data-mode="tunnel">Tunnelling</button>
+    <button type="button" data-mode="tunnel">Light tunnelling</button>
     <button type="button" data-mode="layers">Layers</button>
   </nav>
-  <div class="actions">
-    <button type="button" id="learn">Learn</button>
-    <button type="button" id="compare">Compare</button>
-    <button type="button" id="share">Share</button>
-    <button type="button" id="export">Export</button>
-    <button type="button" id="accuracy">Accuracy</button>
-    <select id="language" aria-label="Language"><option value="en">English</option><option value="es">Español</option></select>
+  <div class="pages segmented" role="tablist" aria-label="Page">
+    <button type="button" role="tab" data-page="simulation">Simulation</button>
+    <button type="button" role="tab" data-page="information">Information</button>
+  </div>
+  <div id="language" class="segmented" role="group" aria-label="Language">
+    <button type="button" data-language="en" lang="en" title="English">EN</button>
+    <button type="button" data-language="es" lang="es" title="Español">ES</button>
   </div>
 </header>
 
 <main>
-  <div id="viewports"></div>
-  <div id="tabs" role="tablist" aria-label="Panel">
-    <button type="button" role="tab" data-tab="explain">Explanation</button>
-    <button type="button" role="tab" data-tab="controls">Controls</button>
-    <button type="button" role="tab" data-tab="plots">Plots</button>
-  </div>
-  <section id="plots" data-panel="plots" aria-label="Plots"></section>
-
-  <aside class="controls" data-panel="controls" aria-label="Controls">
+  <aside id="drawer" class="controls" aria-label="Controls">
     <section id="versus">
       <div id="sides" class="segmented"><button type="button" data-side="0">Left view</button><button type="button" data-side="1">Right view</button></div>
       <p class="hint">The controls change the view you choose here, or the one you touch.</p>
     </section>
 
+    <section data-for="bench">
+      {% call fold("Examples") %}
+      <div class="examples" data-mode="bench"></div>
+      {% endcall %}
+      {% call fold("Pieces on the bench") %}
+      <div class="add-pieces" id="add-pieces">
+        <button type="button" data-kind="convex">Convex lens</button>
+        <button type="button" data-kind="concave">Concave lens</button>
+        <button type="button" data-kind="half">Flat lens</button>
+        <button type="button" data-kind="prism">Prism</button>
+        <button type="button" data-kind="plate">Plate</button>
+      </div>
+      <ul id="pieces" class="pieces"></ul>
+      <p class="hint" id="no-pieces">The bench is empty. Add a piece above.</p>
+      <div id="piece-editor"></div>
+      {% endcall %}
+      {% call fold("Lamp") %}
+      {{ segmented("bench.light", [("white", "White light"), ("single", "One colour")]) }}
+      {{ slider("Wavelength, nm", "bench.wavelength", 1000) }}
+      <p class="hint colour-name" data-group="bench"></p>
+      {{ segmented("bench.lamp", [("parallel", "Parallel beam"), ("point", "Point")]) }}
+      {{ slider("Width of the beam, µm", "bench.beam", 16, 0.5) }}
+      {{ slider("Angle of the beam, degrees", "bench.angle", 30, 0.5) }}
+      {{ slider("Rays of each colour", "bench.rays") }}
+      {{ check("Show the reflections", "bench.reflections") }}
+      {{ choice("Field", "bench.polarisation", [("s", "s: electric field out of the picture"), ("p", "p: electric field in the picture")]) }}
+      {{ choice("Grid", "bench.quality", [("fast", "Fast"), ("normal", "Normal"), ("fine", "Fine, slower")]) }}
+      {% endcall %}
+    </section>
+
+    <section data-for="chip">
+      {% call fold("Examples") %}
+      <div class="examples" data-mode="chip"></div>
+      {% endcall %}
+      {% call fold("The insulator") %}
+      <label class="field">Material<select data-bind="chip.insulator" data-insulators></select></label>
+      {{ slider("Thickness, nm", "chip.thickness", 6, 0.05) }}
+      <p class="hint" id="atoms"></p>
+      {{ slider("Voltage across it, V", "chip.voltage", 2, 0.05) }}
+      {% endcall %}
+      <div data-when="chip.scene=electron">
+        {% call fold("The electron") %}
+        {{ slider("Energy, eV", "chip.energy", 5, 0.05) }}
+        {{ slider("Width of its wave, nm", "chip.packet", 6, 0.1) }}
+        {{ segmented("chip.scale", [("log", "Faint parts visible"), ("linear", "True brightness")]) }}
+        {% endcall %}
+      </div>
+      <div data-when="chip.scene=leakage">
+        {% call fold("The transistor") %}
+        <div class="field"><span>Real chip</span><div id="chips" class="chips"></div></div>
+        {{ slider("Length of the gate, nm", "chip.gate", 200) }}
+        {{ slider("Width of the gate, nm", "chip.depth", 500, 5) }}
+        {{ choice("Time", "chip.pace", [("1", "1 ps each second"), ("10", "10 ps each second"), ("100", "100 ps each second"), ("1000", "1 ns each second"), ("1000000", "1 µs each second"), ("1000000000", "1 ms each second")]) }}
+        {{ slider("Seed of the random numbers", "chip.seed") }}
+        {% endcall %}
+      </div>
+    </section>
+
     <section data-for="waves">
-      <h2>Examples</h2>
+      {% call fold("Examples") %}
       <div class="examples" data-mode="waves"></div>
-      <h2>Build your own</h2>
+      {% endcall %}
+      {% call fold("Build your own") %}
       {{ choice("Scene", "waves.scene", [("slits", "Slits in a wall"), ("grating", "Grooved glass, a grating"), ("lens", "Lens"), ("guide", "Light guide"), ("cylinder", "Rod seen from its end"), ("pulse", "Short flash through a block")]) }}
       <div data-when="waves.scene=slits">
         {{ slider("Number of slits", "waves.count") }}
@@ -104,13 +160,17 @@
         {{ slider("Length of the block, µm", "waves.length", 8, 0.5) }}
         {{ slider("Duration of the flash, fs", "waves.duration", 15, 0.5) }}
       </div>
+      {% endcall %}
+      {% call fold("Light", False) %}
       {{ light("waves") }}
+      {% endcall %}
     </section>
 
     <section data-for="tunnel">
-      <h2>Examples</h2>
+      {% call fold("Examples") %}
       <div class="examples" data-mode="tunnel"></div>
-      <h2>Build your own</h2>
+      {% endcall %}
+      {% call fold("Build your own") %}
       {{ segmented("tunnel.scene", [("prisms", "Gap in glass"), ("guides", "Two guides")]) }}
       <div data-when="tunnel.scene=prisms">
         {{ slider("Air gap, nm", "tunnel.gap", 1200, 5) }}
@@ -123,43 +183,79 @@
         {{ material("Guides", "tunnel.core") }}
         {{ material("Outside", "tunnel.cladding") }}
       </div>
+      {% endcall %}
+      {% call fold("Light", False) %}
       {{ light("tunnel") }}
+      {% endcall %}
     </section>
 
     <section data-for="layers">
-      <h2>Examples</h2>
+      {% call fold("Examples") %}
       <div class="examples" data-mode="layers"></div>
-      <h2>Build your own</h2>
+      {% endcall %}
+      {% call fold("Build your own") %}
       {{ material("From", "layers.incident") }}
       <ul id="films" class="films"></ul>
       <p class="hint" id="no-films">No films: one single surface.</p>
       <div class="pair"><button type="button" id="add-film">Add a film</button><button type="button" id="repeat-films">Repeat the stack</button></div>
       {{ material("To", "layers.exit") }}
       {{ slider("Angle of the beam, degrees", "layers.angle", 70, 0.1) }}
+      {% endcall %}
+      {% call fold("Light", False) %}
       {{ light("layers") }}
+      {% endcall %}
     </section>
 
     <section>
-      <h2>Picture</h2>
-      {{ choice("Show", "view.show", [("field", "The wave"), ("intensity", "Brightness"), ("decibels", "Brightness, faint light too")]) }}
-      {{ slider("Contrast", "view.gain", 6, 0.25) }}
+      {% call fold("Picture", False) %}
+      <div data-not="chip">
+        {{ choice("Show", "view.show", [("field", "The wave"), ("intensity", "Brightness"), ("decibels", "Brightness, faint light too")]) }}
+        {{ slider("Contrast", "view.gain", 6, 0.25) }}
+      </div>
       {{ choice("Colours", "view.palette", [("blue-amber", "Blue and amber"), ("blue-coral", "Blue and coral"), ("teal-orange", "Teal and orange")]) }}
-      {{ check("Move the wave", "view.moving") }}
       {{ check("Outline the materials", "view.outline") }}
+      {% endcall %}
+      {% call fold("Tools") %}
+      <div class="tools-row">
+        <button type="button" id="learn">Learn</button>
+        <button type="button" id="compare">Compare</button>
+        <button type="button" id="share">Share</button>
+        <button type="button" id="export">Export</button>
+        <button type="button" id="accuracy">Accuracy</button>
+      </div>
+      {% endcall %}
     </section>
   </aside>
 
-  <aside class="reading" data-panel="explain" aria-label="Explanation">
-    <div id="lesson" aria-live="polite"></div>
-    <div id="versus-table"></div>
-    <div id="explanation"></div>
-  </aside>
+  <section id="stage" aria-label="Simulation">
+    <div id="viewports"></div>
+    <aside id="lesson" aria-live="polite" aria-label="Learn"></aside>
+    <div id="deck">
+      <div class="play">
+        <button type="button" id="pause" class="primary">Play</button>
+        <button type="button" id="restart">Restart</button>
+        <label class="speed"><span>Speed</span><input type="range" id="speed" min="0.1" max="4" step="0.1" aria-label="Speed"><output id="speed-value"></output></label>
+      </div>
+      <div class="deck-choice" data-for="bench">{{ segmented("bench.view", [("rays", "Rays"), ("waves", "Waves"), ("both", "Both")]) }}</div>
+      <div class="deck-choice" data-for="chip">{{ segmented("chip.scene", [("electron", "One electron"), ("leakage", "Many electrons")]) }}</div>
+      <p class="model-note">A teaching model. Not for designing real lenses or chips.</p>
+    </div>
+  </section>
+
+  <section id="information" aria-label="Information">
+    <article class="reading">
+      <div id="versus-table"></div>
+      <div id="explanation"></div>
+    </article>
+    <section id="plots" aria-label="Plots"></section>
+  </section>
 </main>
 
 <dialog id="share-dialog" aria-label="Share">
   <div class="dialog-head"><h2>Share this view</h2><button type="button" class="close">Close</button></div>
   <div id="share-ready">
-    <p>Scan the code with a phone on the same Wi-Fi, or send the link. It opens exactly what you see.</p>
+    <p id="share-far">Scan the code with a phone on the same Wi-Fi, or send the link. It opens exactly what you see.</p>
+    <p id="share-near">This link opens this view on this computer.</p>
     <figure class="code"><img id="share-code" alt="QR code of the link" width="220" height="220"></figure>
     <div class="copy-row"><input id="share-link" readonly aria-label="Link"><button type="button" id="share-copy" class="primary">Copy</button></div>
     <p class="hint" id="share-name-note">This link uses the name of your computer. If a phone does not open it, write the IPv4 address below.</p>
@@ -174,7 +270,7 @@
     </ul>
   </details>
   <div id="share-address">
-    <p id="share-missing">One number is missing: the address of this computer, which Docker hides from the page. Write it once and the code appears.</p>
+    <p id="share-missing">To open it on a phone, one number is missing: the address of this computer, which Docker hides from the page. Write it once and the code appears.</p>
     <label for="share-host">IPv4 address of this computer</label>
     <div class="copy-row"><input id="share-host" type="text" inputmode="decimal" placeholder="192.168.1.20" autocomplete="off" spellcheck="false"><button type="button" id="share-use">Use it</button></div>
     <p class="hint">In Windows: Settings, Network and internet, Wi-Fi, properties of your network, IPv4 address. You only do this once.</p>
@@ -187,6 +283,7 @@
   <div class="dialog-head"><h2>Export this view</h2><button type="button" class="close">Close</button></div>
   <div class="choices">
     <button type="button" id="export-image"><b>PNG</b><small>The picture at this moment, with title and scale</small></button>
+    <button type="button" id="export-report"><b>PDF</b><small>The picture, every parameter, the results and the sources</small></button>
     <button type="button" data-table="results"><b>CSV, results</b><small>Theory, simulation and details of the grid</small></button>
     <button type="button" data-table="curves"><b>CSV, plots</b><small>Every point of the plots of this scene</small></button>
   </div>
@@ -199,6 +296,9 @@
   <div class="scroller"><table id="checks"><thead><tr><th>Part</th><th>Check</th><th>Error</th><th>Limit</th><th>Result</th></tr></thead><tbody></tbody></table></div>
   <h2 id="limits">What is not modelled</h2>
   <ul class="tools">
+    <li>Rays. They bend by Snell and lose light by Fresnel, but they have no width: they do not spread or interfere. At this size waves do, so the two views differ.</li>
+    <li>The leakage of a real transistor. The insulator is one perfect layer between two pieces of silicon at 300 K, with no defects, no layer of oxide under the hafnium and no levels inside the channel. The electrons follow parabolic bands.</li>
+    <li>Other leaks of a chip, such as current from source to drain. Only the one through the gate insulator is here.</li>
     <li>Quantum light. There are no single photons, no emission of atoms and no quantum electrodynamics. Light is the classical wave of Maxwell.</li>
     <li>How a solid gets its colour. The index of each material is a published measurement. The electrons and energy bands behind it are not computed.</li>
     <li>Very intense light. Materials answer in proportion to the field, so colours do not mix and nothing burns.</li>

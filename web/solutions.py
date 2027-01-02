@@ -19,6 +19,7 @@ class Solutions:
         self._kept = kept
         self._found: OrderedDict[str, engine.Solution] = OrderedDict()
         self._tickets: OrderedDict[str, int] = OrderedDict()
+        self._running: dict[str, engine.Task] = {}
         self._computing = Lock()
         self._guard = Lock()
 
@@ -30,14 +31,33 @@ class Solutions:
 
     def _register(self, page: str, ticket: int) -> None:
         with self._guard:
+            if ticket > self._tickets.get(page, 0) and page in self._running:
+                self._running[page].stop()
             self._tickets[page] = max(ticket, self._tickets.get(page, 0))
             self._tickets.move_to_end(page)
             while len(self._tickets) > 200:
                 self._tickets.popitem(last=False)
 
+    def stop(self, page: str, ticket: int) -> None:
+        self._register(page, ticket)
+
+    def progress(self, page: str) -> dict:
+        with self._guard:
+            task = self._running.get(page)
+        share, step, expected = task.progress() if task else (0.0, 0, 0)
+        return {"running": task is not None, "share": share, "step": step, "expected": expected}
+
+    def _begin(self, view: View, page: str, ticket: int) -> engine.Task:
+        with self._guard:
+            if page and self._tickets.get(page, ticket) > ticket:
+                raise Outdated
+            task = view.task()
+            if page:
+                self._running[page] = task
+            return task
+
     def get(self, view: View, page: str = "", ticket: int = 0) -> engine.Solution:
-        request = view.request()
-        key = repr(request)
+        key = repr((view.request(), view.shape))
         if page:
             self._register(page, ticket)
         found = self._remembered(key)
@@ -47,9 +67,14 @@ class Solutions:
             found = self._remembered(key)
             if found:
                 return found
-            if page and self._tickets.get(page, ticket) > ticket:
-                raise Outdated
-            solution = engine.solve(*request)
+            task = self._begin(view, page, ticket)
+            try:
+                solution = view.solve(task)
+            except engine.Stopped:
+                raise Outdated from None
+            finally:
+                with self._guard:
+                    self._running.pop(page, None)
             with self._guard:
                 self._found[key] = solution
                 while len(self._found) > self._kept:

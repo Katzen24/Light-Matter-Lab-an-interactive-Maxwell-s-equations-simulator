@@ -1,18 +1,37 @@
-import { choices, defaults, examples, materials, mostFilms, ranges } from "./boot.js";
+import { chips, choices, examples, insulators, isWhole, materials, mostFilms, mostPieces, ranges } from "./boot.js";
+import { addPiece, fitPiece, isLens, pieceName, placePiece } from "./bench.js";
 import { colourName } from "./data.js";
 import { button, element } from "./format.js";
 import { t } from "./i18n.js";
-import { own, readFilms, writeFilms } from "./state.js";
+import { own, readFilms, readPieces, writeFilms, writePieces } from "./state.js";
 
 const byId = (id) => document.getElementById(id);
 const clamp = (value, low, high) => Math.min(high, Math.max(low, value));
 
 export class Controls {
-  constructor({ getState, getStack, edit, relook, openLink }) {
-    Object.assign(this, { getState, getStack, edit, relook });
+  constructor({ getState, getStack, getBench, edit, relook, openLink }) {
+    Object.assign(this, { getState, getStack, getBench, edit, relook });
     this.fillMaterials();
     this.bound = [...document.querySelectorAll("[data-bind]")].map((node) => this.bind(node));
     this.fillExamples(openLink);
+    byId("add-pieces").addEventListener("click", (event) => {
+      const chosen = event.target.closest("button");
+      if (!chosen) return;
+      const pieces = addPiece(readPieces(this.getState().bench.pieces), chosen.dataset.kind);
+      this.getBench().selected = pieces.length - 1;
+      this.edit((state) => (state.bench.pieces = writePieces(pieces)));
+    });
+    byId("chips").append(
+      ...chips.map((chip) => {
+        const choice = button(chip.node, () => {
+          const { insulator, thickness, voltage, gate } = chip;
+          this.edit((state) => Object.assign(state.chip, { insulator, thickness, voltage, gate }));
+        });
+        choice.dataset.node = chip.node;
+        choice.title = `${chip.year}. ${chip.source}`;
+        return choice;
+      }),
+    );
     byId("add-film").addEventListener("click", () => {
       this.changeFilms((films) => films.push({ key: "mgf2", nm: 115 }));
     });
@@ -23,6 +42,9 @@ export class Controls {
     for (const select of document.querySelectorAll("select[data-materials]")) {
       const [group, key] = select.dataset.bind.split(".");
       select.append(...choices[group][key].map((name) => new Option(materials.get(name).name, name)));
+    }
+    for (const select of document.querySelectorAll("select[data-insulators]")) {
+      select.append(...[...insulators.values()].map(({ key, name }) => new Option(name, key)));
     }
   }
 
@@ -50,7 +72,7 @@ export class Controls {
     const [range, box] = node.querySelectorAll("input");
     const [low, high] = ranges[group === "view" ? "look" : group][key];
     const reach = Number(node.dataset.reach || high);
-    const step = node.dataset.step || (Number.isInteger(defaults[group][key]) ? 1 : 0.1);
+    const step = node.dataset.step || (isWhole(group, key) ? 1 : 0.1);
     for (const input of [range, box]) Object.assign(input, { min: low, max: high, step });
     range.max = reach;
     range.addEventListener("input", () => set(range.valueAsNumber));
@@ -75,6 +97,107 @@ export class Controls {
       card.append(picture, element("span", title));
       document.querySelector(`.examples[data-mode="${new URLSearchParams(link).get("mode")}"]`).append(card);
     }
+  }
+
+  changePiece(at, change) {
+    const pieces = readPieces(this.getState().bench.pieces);
+    if (!pieces[at]) return;
+    change(pieces);
+    this.edit((state) => (state.bench.pieces = writePieces(pieces)));
+  }
+
+  pieceSlider(label, at, key, [low, high], step) {
+    const row = element("div", undefined, "slider");
+    const [range, box] = ["range", "number"].map((type) => {
+      const input = element("input");
+      Object.assign(input, { type, min: low, max: high, step });
+      input.setAttribute("aria-label", label);
+      return input;
+    });
+    const set = (value) => {
+      if (Number.isFinite(value)) this.changePiece(at, (pieces) => (pieces[at] = placePiece({ ...pieces[at], [key]: value })));
+    };
+    range.addEventListener("input", () => set(range.valueAsNumber));
+    box.addEventListener("change", () => set(box.valueAsNumber));
+    row.append(element("span", label, "name"), range, box);
+    const sync = (piece) => {
+      range.value = piece[key];
+      if (document.activeElement !== box) box.value = piece[key];
+    };
+    return { row, sync };
+  }
+
+  buildEditor(at, piece) {
+    const select = element("select");
+    select.append(...choices.bench.piece_material.map((name) => new Option(materials.get(name).name, name)));
+    select.addEventListener("change", () => this.changePiece(at, (pieces) => (pieces[at].key = select.value)));
+    const field = element("label", t("Material"), "field");
+    field.append(select);
+    const lens = isLens(piece.kind);
+    const lowest = lens ? fitPiece({ ...piece, form: 0 }).form : 0;
+    const [label, reach, step] = lens ? [t("Radius of its faces, µm"), [lowest, 60], 0.1] : piece.kind === "prism" ? [t("Angle at its tip, degrees"), [10, 90], 1] : [t("Thickness, µm"), [0.3, 10], 0.1];
+    const sliders = [
+      this.pieceSlider(t("Place along the bench, µm"), at, "x", [1, 35], 0.1),
+      this.pieceSlider(t("Height on the bench, µm"), at, "y", [-9, 9], 0.1),
+      this.pieceSlider(t("Size, µm"), at, "height", [2, 18], 0.5),
+      this.pieceSlider(label, at, "form", reach, step),
+      this.pieceSlider(t("Turn, degrees"), at, "tilt", [-90, 90], 1),
+    ];
+    byId("piece-editor").replaceChildren(element("h3", pieceName(piece.kind)), field, ...sliders.map(({ row }) => row));
+    this.syncEditor = (now) => {
+      select.value = now.key;
+      sliders.forEach(({ sync }) => sync(now));
+    };
+  }
+
+  syncPieces(state) {
+    const pieces = readPieces(state.bench.pieces);
+    const bench = this.getBench();
+    if (!bench) return;
+    byId("pieces").replaceChildren(
+      ...pieces.map((piece, at) => {
+        const row = element("li");
+        const name = button(`${at + 1}. ${pieceName(piece.kind)}`, () => {
+          bench.select(at === bench.selected ? -1 : at);
+        });
+        name.setAttribute("aria-pressed", at === bench.selected);
+        name.append(element("small", materials.get(piece.key).name));
+        const remove = button("×", () => {
+          bench.selected = Math.min(bench.selected, pieces.length - 2);
+          this.changePiece(at, (all) => all.splice(at, 1));
+        });
+        remove.setAttribute("aria-label", t("Remove piece {n}", { n: at + 1 }));
+        row.append(name, remove);
+        return row;
+      }),
+    );
+    byId("no-pieces").hidden = pieces.length > 0;
+    for (const add of byId("add-pieces").children) add.disabled = pieces.length >= mostPieces;
+    const chosen = pieces[bench.selected];
+    const wanted = chosen ? `${bench.selected}:${chosen.kind}:${chosen.height}` : "";
+    if (wanted !== this.editing) {
+      const inside = byId("piece-editor").contains(document.activeElement);
+      if (chosen && !(inside && this.editing?.split(":")[0] === String(bench.selected) && this.editing.split(":")[1] === chosen.kind)) {
+        this.buildEditor(bench.selected, chosen);
+        this.editing = wanted;
+      } else if (!chosen) {
+        byId("piece-editor").replaceChildren();
+        this.editing = wanted;
+      }
+    }
+    if (chosen) this.syncEditor(chosen);
+  }
+
+  syncChip({ chip }) {
+    for (const choice of byId("chips").children) {
+      const { insulator, thickness, voltage, gate } = chips.find(({ node }) => node === choice.dataset.node);
+      const same = insulator === chip.insulator && thickness === chip.thickness && voltage === chip.voltage && gate === chip.gate;
+      choice.setAttribute("aria-pressed", same);
+    }
+    const { permittivity } = insulators.get(chip.insulator);
+    const equal = (chip.thickness * insulators.get("sio2").permittivity) / permittivity;
+    byId("atoms").textContent =
+      chip.insulator === "sio2" ? t("A silicon atom measures 0.26 nm: this is about {n} atoms.", { n: Math.max(1, Math.round(chip.thickness / 0.26)) }) : t("It controls the channel like {nm} nm of SiO₂.", { nm: equal.toFixed(2) });
   }
 
   changeFilms(change) {
@@ -128,8 +251,25 @@ export class Controls {
       node.hidden = !wanted.split("|").includes(String(state[group][key]));
     }
     for (const node of document.querySelectorAll(".colour-name")) node.textContent = colourName(state[node.dataset.group].wavelength);
+    for (const node of document.querySelectorAll("[data-not]")) node.hidden = node.dataset.not === state.mode;
     byId("spacing-row").hidden = own(state).count === 1;
     this.syncFilms(state);
+    this.syncPieces(state);
+    this.syncChip(state);
+  }
+
+  parameters() {
+    const { mode } = this.getState();
+    const found = [];
+    for (const node of document.querySelectorAll(`#drawer [data-for="${mode}"] [data-bind]`)) {
+      if (node.closest("[hidden]")) continue;
+      const title = node.closest(".fold").querySelector("summary").textContent;
+      if (node.matches(".slider")) found.push([node.querySelector(".name").textContent, node.querySelectorAll("input")[1].value]);
+      else if (node.matches(".segmented")) found.push([title, node.querySelector('[aria-pressed="true"]')?.textContent ?? ""]);
+      else if (node.type === "checkbox") found.push([node.parentElement.textContent.trim(), node.checked ? t("Yes") : t("No")]);
+      else found.push([node.parentElement.firstChild.textContent, node.selectedOptions[0]?.textContent ?? ""]);
+    }
+    return found;
   }
 
   markExample(link) {

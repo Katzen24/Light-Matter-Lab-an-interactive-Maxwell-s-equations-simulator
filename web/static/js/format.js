@@ -9,6 +9,17 @@ const minus = (text) => text.replace("-", "−");
 export const fixed = (value, digits) => minus(value.toFixed(digits)).replace(/^−(0(?:\.0+)?)$/, "$1");
 export const scientific = (value) => (value === 0 ? "0" : minus(value.toExponential(1)));
 
+const RAISED = { "-": "⁻", 0: "⁰", 1: "¹", 2: "²", 3: "³", 4: "⁴", 5: "⁵", 6: "⁶", 7: "⁷", 8: "⁸", 9: "⁹" };
+
+export function powerOfTen(value) {
+  if (value === 0) return "0";
+  let power = Math.floor(Math.log10(value) + 1e-9);
+  let front = Number((value / 10 ** power).toPrecision(2));
+  if (front === 10) [front, power] = [1, power + 1];
+  const raised = [...String(power)].map((sign) => RAISED[sign]).join("");
+  return `${front === 1 ? "" : `${front} × `}10${raised}`;
+}
+
 export function percent(value) {
   const size = Math.abs(100 * value);
   if (size !== 0 && size < 0.0095) return size < 1e-8 ? "0 %" : "< 0.01 %";
